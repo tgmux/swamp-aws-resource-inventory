@@ -1061,6 +1061,36 @@ Deno.test("classifyListError sorts the errors real accounts return", () => {
       "Error occurred during operation 'ListPolicyGrants'.",
       null,
     ],
+    [
+      "ResourceNotFoundException",
+      "The request failed because Security Lake isn't enabled in this Region.",
+      "absent",
+    ],
+    [
+      "GeneralServiceException",
+      "This region is not supported. (Service: GameLift)",
+      "absent",
+    ],
+    [
+      "HandlerInternalFailureException",
+      "Unable to execute HTTP request: Connect to inspector.af-south-1.amazonaws.com:443 failed",
+      "absent",
+    ],
+    [
+      "InvalidRequestException",
+      "Invalid request provided: Missing ServiceNetworkIdentifier",
+      "unlistable",
+    ],
+    [
+      "GeneralServiceException",
+      "Handler returned status FAILED: Invoking account is not enabled. (Service: Inspector2)",
+      "absent",
+    ],
+    [
+      "GeneralServiceException",
+      "Handler returned status FAILED: Not authorized to make this request. (Service: Athena)",
+      "denied",
+    ],
     ["ThrottlingException", "Rate exceeded", null],
     ["HandlerInternalFailureException", "Internal failure", null],
   ];
