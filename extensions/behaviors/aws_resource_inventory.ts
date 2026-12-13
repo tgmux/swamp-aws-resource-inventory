@@ -104,6 +104,9 @@ const ScanArgsSchema = z.object({
   onlyTypes: z.array(z.string()).optional().describe(
     "Sweep only CloudFormation types starting with one of these prefixes, e.g. AWS::EC2::. Resource Explorer regions are unaffected.",
   ),
+  includeAwsManaged: z.boolean().default(false).describe(
+    "Keep resources AWS owns or provides in every account (managed IAM policies, AWS-managed prefix lists, default parameter groups, public CloudFormation types, ...). Resource Explorer never returns them.",
+  ),
   includeGlobal: z.boolean().default(true).describe(
     "Read account-wide types (IAM, CloudFront, Route 53, S3 buckets, ...) into region 'global'.",
   ),
@@ -130,6 +133,12 @@ const RegionResultSchema = z.object({
     "Cloud Control types listed; null for Resource Explorer.",
   ),
   typeErrors: z.number(),
+  typesDenied: z.number().describe(
+    "Types the credentials may not list here; not counted as errors.",
+  ),
+  awsManagedSkipped: z.number().describe(
+    "AWS-owned resources left out (see includeAwsManaged).",
+  ),
   errors: z.array(z.object({ type: z.string().nullable(), error: z.string() }))
     .describe("Up to 10 errors, for diagnosis."),
   fallbackReason: z.string().nullable().describe(
@@ -150,6 +159,10 @@ const SummarySchema = z.object({
   regions: z.array(RegionResultSchema),
   skippedRegions: z.array(z.string()),
   disabledRegions: z.array(z.string()),
+  deniedTypes: z.array(z.object({ type: z.string(), reason: z.string() }))
+    .describe(
+      "Types the credentials may not list (in at least one region). Resources of these types are not inventoried; grant the permission to include them.",
+    ),
   resourceExplorerRegions: z.array(z.string()),
   cloudControlRegions: z.array(z.string()),
   resources: z.number(),
@@ -169,6 +182,9 @@ const CatalogSchema = z.object({
   types: z.array(z.string()),
   unlistable: z.record(z.string(), z.string()).describe(
     "Types Cloud Control can't list on their own, with the reason.",
+  ),
+  denied: z.record(z.string(), z.string()).default({}).describe(
+    "Types the credentials' own policies don't allow listing; skipped until the catalog is rebuilt.",
   ),
 });
 
@@ -271,6 +287,101 @@ export function rowFromExplorer(
   };
 }
 
+/** Names AWS gives the resources it provides in every account, by type. */
+const AWS_PROVIDED_NAMES: Record<string, RegExp> = {
+  "AWS::AppConfig::DeploymentStrategy": /^AppConfig\./,
+  "AWS::Athena::DataCatalog": /^AwsDataCatalog$/,
+  "AWS::Cassandra::Keyspace": /^system/,
+  // Built-in and partner action types every account sees: Category|Provider|Version.
+  "AWS::CodePipeline::CustomActionType": new RegExp(
+    "^[^|]+\\|(" + [
+      "AlexaSkillsKit",
+      "AppConfig",
+      "CloudFormation",
+      "CloudFormationStackInstances",
+      "CloudFormationStackSet",
+      "CodeBuild",
+      "CodeCommit",
+      "CodeDeploy",
+      "CodeDeployToECS",
+      "CodePipeline",
+      "CodeStarSourceConnection",
+      "Commands",
+      "DeviceFarm",
+      "EC2",
+      "ECR",
+      "ECRBuildAndPublish",
+      "ECS",
+      "EKS",
+      "ElasticBeanstalk",
+      "GhostInspector",
+      "GitHub",
+      "InspectorScan",
+      "Lambda",
+      "Manual",
+      "MFStormRunner",
+      "OpsWorks",
+      "Runscope",
+      "S3",
+      "S3PublishDev",
+      "ServiceCatalog",
+      "StepFunctions",
+    ].join("|") + ")\\|",
+  ),
+  "AWS::AppConfig::Extension": /^AWS\./,
+  "AWS::CodeDeploy::DeploymentConfig": /^CodeDeployDefault\./,
+  "AWS::DAX::ParameterGroup": /^default\./,
+  "AWS::DocDB::DBClusterParameterGroup": /^default\./,
+  "AWS::ECS::CapacityProvider": /^FARGATE(_SPOT)?$/,
+  "AWS::ElastiCache::ParameterGroup": /^default\./,
+  "AWS::ElastiCache::User": /^default(\.|$)/,
+  "AWS::ElastiCache::UserGroup": /^default(\.|$)/,
+  "AWS::KMS::Alias": /^alias\/aws\//,
+  "AWS::MemoryDB::ACL": /^open-access$/,
+  "AWS::MemoryDB::ParameterGroup": /^default\./,
+  "AWS::MemoryDB::User": /^default$/,
+  "AWS::Neptune::DBClusterParameterGroup": /^default\./,
+  "AWS::RDS::DBClusterParameterGroup": /^default\./,
+  "AWS::RDS::DBParameterGroup": /^default\./,
+  "AWS::RDS::OptionGroup": /^default:/,
+  "AWS::Redshift::ClusterParameterGroup": /^default\./,
+  "AWS::SSM::PatchBaseline": /^AWS-/,
+  // SSM refuses customer document names starting with these.
+  "AWS::SSM::Document": /^(aws|amazon|amzn)/i,
+};
+
+/**
+ * Why a Cloud Control resource is AWS's rather than the account's, or null.
+ * Resource Explorer leaves these out; the sweep lists them in every region.
+ */
+export function awsProvided(
+  row: ResourceRow,
+  accountId: string,
+): string | null {
+  if (row.arn) {
+    const [, , , region, owner] = row.arn.split(":");
+    if (owner === "aws") return "AWS-managed";
+    // The organization belongs to the management account, but is the
+    // account's organization all the same.
+    if (
+      /^\d{12}$/.test(owner ?? "") && owner !== accountId &&
+      !row.resourceType.startsWith("AWS::Organizations::")
+    ) {
+      return "owned by another account";
+    }
+    if (region && !owner) return "public (no owning account)";
+  }
+  const pattern = AWS_PROVIDED_NAMES[row.resourceType];
+  const name = row.identifier?.split("/").pop() ?? "";
+  if (
+    pattern && row.identifier &&
+    (pattern.test(row.identifier) || pattern.test(name))
+  ) {
+    return "provided by AWS";
+  }
+  return null;
+}
+
 /** A row from a Cloud Control resource description. */
 export function rowFromCloudControl(
   type: string,
@@ -320,7 +431,7 @@ interface Context {
   ) => Promise<Record<string, unknown> | null>;
 }
 
-const MAX_ERRORS = 10;
+const MAX_ERRORS = 20;
 
 /** Behavior type that inventories every AWS resource into Postgres. */
 export const behavior = {
@@ -541,6 +652,8 @@ export const behavior = {
         const add = (row: ResourceRow) => rows.set(row.resourceKey, row);
         const results: RegionResult[] = [];
         const covered: CoveredScope[] = [];
+        /** Every type denied anywhere this run (or learned), with why. */
+        const deniedTypes = new Map<string, string>();
 
         const byView = new Map<string, { via: string; regions: string[] }>();
         for (const [region, p] of explorerPlan) {
@@ -582,6 +695,8 @@ export const behavior = {
                   resources: counts.get(region) ?? 0,
                   typesListed: null,
                   typeErrors: 0,
+                  typesDenied: 0,
+                  awsManagedSkipped: 0,
                   errors: [],
                   fallbackReason: null,
                   seconds: (Date.now() - started) / 1000,
@@ -634,6 +749,7 @@ export const behavior = {
               builtIn: homeRegion,
               types,
               unlistable: {},
+              denied: {},
             };
             log?.info("Built the type catalog: {count} resource types", {
               count: types.length,
@@ -648,6 +764,10 @@ export const behavior = {
           }
         }
         const unlistable = new Map(Object.entries(catalog?.unlistable ?? {}));
+        /** Learned identity-policy denials, skipped on later runs. */
+        const denied = new Map(Object.entries(catalog?.denied ?? {}));
+        for (const [t, r] of denied) deniedTypes.set(t, r);
+        const includeAwsManaged = args.includeAwsManaged ?? false;
         const typeFilter = args.onlyTypes?.length ? args.onlyTypes : null;
         const filtered = (t: string) =>
           !typeFilter || typeFilter.some((p) => t.startsWith(p));
@@ -667,12 +787,17 @@ export const behavior = {
           const errors: { type: string | null; error: string }[] = [];
           const done: string[] = [];
           let typeErrors = 0;
+          let typesDenied = 0;
+          let awsManagedSkipped = 0;
           let listed = 0;
           let count = 0;
           const cc = clients.cloudControl(region);
           try {
             await mapPool(types, args.typeConcurrency ?? 8, async (type) => {
-              if (unlistable.has(type)) return;
+              if (unlistable.has(type) || denied.has(type)) {
+                if (denied.has(type)) typesDenied++;
+                return;
+              }
               let outcome;
               try {
                 outcome = await call((s) => listType(cc, type, s));
@@ -685,14 +810,19 @@ export const behavior = {
                   listed++;
                   done.push(type);
                   for (const r of outcome.resources) {
-                    add(rowFromCloudControl(
+                    const row = rowFromCloudControl(
                       type,
                       rowRegion,
                       r.identifier,
                       r.properties,
                       accountId,
                       label,
-                    ));
+                    );
+                    if (!includeAwsManaged && awsProvided(row, accountId)) {
+                      awsManagedSkipped++;
+                      continue;
+                    }
+                    add(row);
                     count++;
                   }
                   break;
@@ -701,6 +831,13 @@ export const behavior = {
                   break;
                 case "unlistable":
                   unlistable.set(type, outcome.reason);
+                  break;
+                case "denied":
+                  typesDenied++;
+                  deniedTypes.set(type, outcome.reason);
+                  // Only the caller's own policy holds everywhere; an SCP
+                  // denial may be regional, so the type is tried again.
+                  if (outcome.identityPolicy) denied.set(type, outcome.reason);
                   break;
                 case "error":
                   typeErrors++;
@@ -712,7 +849,9 @@ export const behavior = {
           } finally {
             cc.destroy();
           }
-          const complete = typeErrors === 0 && wholeScope;
+          // Listing nothing at all (every type denied, say) proves nothing
+          // about what exists, so it never counts as complete.
+          const complete = typeErrors === 0 && wholeScope && listed > 0;
           if (complete) covered.push({ region: rowRegion });
           else if (done.length) {
             covered.push({ region: rowRegion, types: done });
@@ -724,19 +863,22 @@ export const behavior = {
             resources: count,
             typesListed: listed,
             typeErrors,
+            typesDenied,
+            awsManagedSkipped,
             errors,
             fallbackReason,
             seconds: (Date.now() - started) / 1000,
           };
           results.push(result);
           log?.info(
-            "{region}: {count} resources from {listed} types via Cloud Control in {seconds}s ({errors} type errors)",
+            "{region}: {count} resources from {listed} types via Cloud Control in {seconds}s ({errors} type errors, {denied} denied)",
             {
               region: rowRegion,
               count,
               listed,
               seconds: Math.round(result.seconds),
               errors: typeErrors,
+              denied: typesDenied,
             },
           );
         };
@@ -803,6 +945,11 @@ export const behavior = {
               resources: parts.reduce((n, p) => n + p.resources, 0),
               typesListed: parts.reduce((n, p) => n + (p.typesListed ?? 0), 0),
               typeErrors,
+              typesDenied: parts.reduce((n, p) => n + p.typesDenied, 0),
+              awsManagedSkipped: parts.reduce(
+                (n, p) => n + p.awsManagedSkipped,
+                0,
+              ),
               errors,
               fallbackReason: null,
               seconds: parts.reduce((n, p) => n + p.seconds, 0),
@@ -819,14 +966,13 @@ export const behavior = {
         const regionResults = results.filter((r) => r.region !== "global");
         const nothingRead = results.length > 0 &&
           results.every((r) =>
-            r.source === "cloud-control" && r.typesListed === 0 &&
-            r.typeErrors > 0
+            r.source === "cloud-control" && r.typesListed === 0
           );
         if (nothingRead) {
+          const first = results.flatMap((r) => r.errors)[0]?.error ??
+            [...deniedTypes.values()][0] ?? "unknown";
           throw new Error(
-            `Every listing failed; first error: ${
-              results.flatMap((r) => r.errors)[0]?.error ?? "unknown"
-            }`,
+            `Every listing failed or was denied; check the credentials' permissions. First problem: ${first}`,
           );
         }
 
@@ -838,6 +984,9 @@ export const behavior = {
               ...catalog,
               unlistable: Object.fromEntries(
                 [...unlistable].sort(([a], [b]) => a.localeCompare(b)),
+              ),
+              denied: Object.fromEntries(
+                [...denied].sort(([a], [b]) => a.localeCompare(b)),
               ),
             }),
           );
@@ -885,6 +1034,9 @@ export const behavior = {
             regions: results,
             skippedRegions,
             disabledRegions,
+            deniedTypes: [...deniedTypes]
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([type, reason]) => ({ type, reason })),
             resourceExplorerRegions: results
               .filter((r) => r.source === "resource-explorer")
               .map((r) => r.region),

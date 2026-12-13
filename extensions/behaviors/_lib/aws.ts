@@ -301,20 +301,97 @@ export type TypeListing =
   }
   /** The type can't be listed on its own (needs a parent, or has no list handler). */
   | { kind: "unlistable"; reason: string }
-  /** The type does not exist in this region, so nothing of it can either. */
+  /**
+   * The type does not exist in this region, or its service was never set up
+   * here, so there is nothing of it to list.
+   */
   | { kind: "absent" }
+  /**
+   * Not allowed to list. `identityPolicy` is true when the caller's own
+   * policies lack the permission, which holds in every region; otherwise
+   * (an SCP, say) it may be specific to this region.
+   */
+  | { kind: "denied"; reason: string; identityPolicy: boolean }
   | { kind: "error"; error: string };
 
-/** Errors that say a type can never be listed without more input. */
-function unlistableReason(e: unknown): string | null {
-  const name = errorName(e);
+/** Errors saying the type's service was never set up in this region. */
+const NOT_SET_UP = new RegExp(
+  [
+    "not subscribed",
+    "subscription does not exist",
+    "complete .{0,60}setup",
+    "has not been (set up|enabled|onboarded)",
+    "is not (enabled|onboarded) for",
+    "not supported in this region",
+    "not available in (this|the) region",
+    "doesn't have access to cost category",
+    "Account not initialized|UninitializedAccount",
+    "No default admin could be found",
+    "no detector was found",
+    "is not registered as a publisher",
+    "Access Grants Instance does not exist",
+    "is setting up this region",
+    "TelemetryEnrichmentStatus is not found",
+    // The service has no endpoint in this region.
+    "UnknownHostException",
+  ].join("|"),
+  "i",
+);
+
+/** Errors saying the list call needs input, such as a parent's ID. */
+const NEEDS_INPUT = new RegExp(
+  [
+    "ResourceModel",
+    "required key",
+    "is required",
+    "required argument",
+    "must be provided",
+    "must not be null",
+    "Value null at",
+    "List operation is not supported",
+    "should be one of ARN or Type Name",
+    "undefined does not exist",
+  ].join("|"),
+  "i",
+);
+
+const DENIED = new RegExp(
+  [
+    "not authorized to perform",
+    "don't have permissions?",
+    "AccessDenied",
+    "status FAILED: (Unauthorized|Forbidden)",
+    // Seen for services the account can't use in an opt-in region.
+    "security token included in the request is invalid",
+  ].join("|"),
+  "i",
+);
+
+/** A handler rejecting the page size: some allow at most 20 or 50. */
+const PAGE_SIZE = /maxResults|max (records|results)/i;
+
+/** Classify a failed list call; null means a genuine error. */
+export function classifyListError(
+  e: unknown,
+): Exclude<TypeListing, { kind: "listed" } | { kind: "error" }> | null {
+  const name = errorName(e) ?? "";
   const text = errorText(e);
-  if (name === "UnsupportedActionException") return "no list handler";
-  if (
-    name === "InvalidRequestException" &&
-    /ResourceModel|required key/i.test(text)
-  ) {
-    return "list needs a parent resource";
+  if (name === "TypeNotFoundException") return { kind: "absent" };
+  if (name === "UnsupportedActionException") {
+    return { kind: "unlistable", reason: "no list handler" };
+  }
+  // Checked before denial: some services answer "access denied" until set up.
+  if (NOT_SET_UP.test(text)) return { kind: "absent" };
+  if (NEEDS_INPUT.test(text)) {
+    return { kind: "unlistable", reason: "list needs a parent resource" };
+  }
+  if (/AccessDenied/i.test(name) || DENIED.test(text)) {
+    const action = text.match(/perform: ([\w-]+:\w+)/)?.[1];
+    return {
+      kind: "denied",
+      reason: action ? `${action} not allowed` : "access denied",
+      identityPolicy: /no identity-based policy allows/i.test(text),
+    };
   }
   return null;
 }
@@ -330,16 +407,25 @@ export async function listType(
     properties: Record<string, unknown>;
   }[] = [];
   let NextToken: string | undefined;
+  // Left to the handler's own default once it has rejected 100.
+  let MaxResults: number | undefined = 100;
   try {
-    do {
-      const page = await cc.send<CcListResourcesCommandOutput>(
-        new CcListResourcesCommand({
-          TypeName: typeName,
-          MaxResults: 100,
-          NextToken,
-        }),
-        { abortSignal: signal },
-      );
+    for (;;) {
+      let page: CcListResourcesCommandOutput;
+      try {
+        page = await cc.send<CcListResourcesCommandOutput>(
+          new CcListResourcesCommand({
+            TypeName: typeName,
+            MaxResults,
+            NextToken,
+          }),
+          { abortSignal: signal },
+        );
+      } catch (e) {
+        if (MaxResults === undefined || !PAGE_SIZE.test(errorText(e))) throw e;
+        MaxResults = undefined;
+        continue; // Same page again, without a page size.
+      }
       for (const d of page.ResourceDescriptions ?? []) {
         if (!d.Identifier) continue;
         let properties: Record<string, unknown> = {};
@@ -351,13 +437,11 @@ export async function listType(
         resources.push({ identifier: d.Identifier, properties });
       }
       NextToken = page.NextToken;
-    } while (NextToken);
+      if (!NextToken) break;
+    }
   } catch (e) {
     if (signal?.aborted) throw e;
-    if (errorName(e) === "TypeNotFoundException") return { kind: "absent" };
-    const reason = unlistableReason(e);
-    if (reason) return { kind: "unlistable", reason };
-    return { kind: "error", error: errorText(e) };
+    return classifyListError(e) ?? { kind: "error", error: errorText(e) };
   }
   return { kind: "listed", resources };
 }

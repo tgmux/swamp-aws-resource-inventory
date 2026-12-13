@@ -15,6 +15,7 @@ import {
 } from "jsr:@std/assert@1.0.19";
 import { createModelTestContext } from "jsr:@swamp-club/swamp-testing@0.20261211.92";
 import {
+  awsProvided,
   behavior,
   type ClientFactory,
   globalRegionOf,
@@ -24,6 +25,7 @@ import {
   type ScanClient,
   type ScanWrite,
 } from "./aws_resource_inventory.ts";
+import { classifyListError } from "./_lib/aws.ts";
 
 const ACCOUNT = "111122223333";
 const VIEW_E2 =
@@ -489,7 +491,7 @@ Deno.test("a failing type leaves the region incomplete, covered type by type", a
   const fake = account({
     "cc:us-west-2:ListResources": (i, s) => {
       if (i.TypeName === "AWS::Lambda::Function") {
-        throw awsError("AccessDeniedException", "lambda:ListFunctions denied");
+        throw awsError("GeneralServiceException", "lambda handler broke");
       }
       return fake.handlers["cc:*:ListResources"](i, s);
     },
@@ -503,7 +505,7 @@ Deno.test("a failing type leaves the region incomplete, covered type by type", a
   assertEquals(w2.typeErrors, 1);
   assertStringIncludes(
     JSON.stringify(w2.errors),
-    "lambda:ListFunctions denied",
+    "lambda handler broke",
   );
   const scope = t.scan().covered.find((c) => c.region === "us-west-2")!;
   assertEquals(scope.types, ["AWS::EC2::VPC"]);
@@ -562,17 +564,187 @@ Deno.test("skipped regions are not read; global types they serve are reported", 
   assert(warnings.some((w) => w.includes("us-west-2")));
 });
 
-Deno.test("when every listing fails the scan throws and writes nothing", async () => {
+for (
+  const [name, error] of [
+    ["fails", awsError("GeneralServiceException", "broken")],
+    [
+      "is denied",
+      awsError(
+        "AccessDeniedException",
+        `User: arn:aws:iam::${ACCOUNT}:user/ro is not authorized to perform: cloudformation:ListResources because no identity-based policy allows the cloudformation:ListResources action`,
+      ),
+    ],
+  ] as const
+) {
+  Deno.test(`when every listing ${name} the scan throws and writes nothing`, async () => {
+    const fake = account({
+      "re:us-east-2:ListIndexes": () => ({ Indexes: [] }),
+      "cc:*:ListResources": () => {
+        throw error;
+      },
+    });
+    const t = setup(fake);
+    const e = await assertRejects(() => t.run(), Error);
+    assertStringIncludes(e.message, "Every listing failed or was denied");
+    assertEquals(t.store.writes.length, 0);
+  });
+}
+
+const baseCc = account().handlers["cc:*:ListResources"];
+const identityDenial = (action: string) =>
+  awsError(
+    "AccessDeniedException",
+    `Handler returned status FAILED: User: arn:aws:iam::${ACCOUNT}:user/ro is not authorized to perform: ${action} because no identity-based policy allows the ${action} action`,
+  );
+
+Deno.test("permission gaps are reported, learned, and don't make a region incomplete", async () => {
   const fake = account({
-    "re:us-east-2:ListIndexes": () => ({ Indexes: [] }),
-    "cc:*:ListResources": () => {
-      throw awsError("AccessDeniedException", "denied");
+    "cc:*:ListResources": (i, s) => {
+      if (i.TypeName === "AWS::Lambda::Function") {
+        throw identityDenial("lambda:ListFunctions");
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake, { args: { concurrency: 1 } });
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(s.deniedTypes, [{
+    type: "AWS::Lambda::Function",
+    reason: "lambda:ListFunctions not allowed",
+  }]);
+  assertEquals(s.complete, true);
+  assertEquals(regionOf(s, "us-east-1").typesDenied, 1);
+  assertEquals(regionOf(s, "us-east-1").typeErrors, 0);
+  // Learned in the first region swept, so the second never tries it.
+  assertEquals(fake.ccCallsFor("AWS::Lambda::Function").length, 1);
+  assertEquals(
+    (t.written("type-catalog")!.denied as Record<string, string>)[
+      "AWS::Lambda::Function"
+    ],
+    "lambda:ListFunctions not allowed",
+  );
+});
+
+Deno.test("an SCP denial is reported but retried in every region", async () => {
+  const fake = account({
+    "cc:*:ListResources": (i, s) => {
+      if (i.TypeName === "AWS::Lambda::Function") {
+        throw awsError(
+          "AccessDeniedException",
+          "User is not authorized to perform: lambda:ListFunctions with an explicit deny in a service control policy",
+        );
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake, { args: { concurrency: 1 } });
+  await t.run();
+  assertEquals(fake.ccCallsFor("AWS::Lambda::Function").length, 2);
+  assertEquals(t.written("type-catalog")!.denied, {});
+  assertEquals((t.written("summary")!.deniedTypes as unknown[]).length, 1);
+});
+
+Deno.test("a cached denial is skipped and still reported", async () => {
+  const fake = account();
+  const t = setup(fake, {
+    stored: {
+      "type-catalog": {
+        builtAt: new Date().toISOString(),
+        builtIn: "us-east-2",
+        types: TYPES,
+        unlistable: {},
+        denied: { "AWS::Lambda::Function": "lambda:ListFunctions not allowed" },
+      },
+    },
+  });
+  await t.run();
+  assertEquals(fake.ccCallsFor("AWS::Lambda::Function").length, 0);
+  assertEquals((t.written("summary")!.deniedTypes as unknown[]).length, 1);
+});
+
+Deno.test("a region where every type is denied is never complete", async () => {
+  const fake = account({
+    "cc:us-west-2:ListResources": () => {
+      throw awsError(
+        "AccessDeniedException",
+        "not authorized to perform: x:List with an explicit deny in a service control policy",
+      );
     },
   });
   const t = setup(fake);
-  const error = await assertRejects(() => t.run(), Error);
-  assertStringIncludes(error.message, "Every listing failed");
-  assertEquals(t.store.writes.length, 0);
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(regionOf(s, "us-west-2").complete, false);
+  assert(!t.scan().covered.some((c) => c.region === "us-west-2"));
+  assertEquals(s.complete, false);
+});
+
+Deno.test("services never set up count as empty, not as errors", async () => {
+  const fake = account({
+    "cc:*:ListResources": (i, s) => {
+      if (i.TypeName === "AWS::Lambda::Function") {
+        throw awsError(
+          "InvalidRequestException",
+          "Handler returned status FAILED: Invalid request provided: Your account has not subscribed to this service yet",
+        );
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake);
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(s.complete, true);
+  assertEquals(regionOf(s, "us-east-1").typeErrors, 0);
+});
+
+Deno.test("AWS-owned resources are left out unless asked for", async () => {
+  const handlers = {
+    "cc:*:ListResources": (i: Input, s?: AbortSignal) => {
+      if (i.TypeName === "AWS::KMS::Alias") {
+        return {
+          ResourceDescriptions: [
+            { Identifier: "alias/aws/ssm", Properties: "{}" },
+            { Identifier: "alias/app", Properties: "{}" },
+          ],
+        };
+      }
+      if (i.TypeName === "AWS::IAM::Role") {
+        return {
+          ResourceDescriptions: [{
+            Identifier: "arn:aws:iam::aws:policy/ReadOnlyAccess",
+            Properties: "{}",
+          }],
+        };
+      }
+      return baseCc(i, s);
+    },
+    "cfn:us-east-2:ListTypes": (i: Input) => ({
+      TypeSummaries:
+        (i.ProvisioningType === "FULLY_MUTABLE"
+          ? [...TYPES, "AWS::KMS::Alias"]
+          : []).map((TypeName) => ({ TypeName })),
+    }),
+  };
+  const t = setup(account(handlers), { args: { onlyRegions: ["us-east-1"] } });
+  await t.run();
+  const keys = t.scan().rows.map((r) => r.resourceKey);
+  assert(
+    keys.includes(
+      `cloudcontrol:${ACCOUNT}:us-east-1:AWS::KMS::Alias:alias/app`,
+    ),
+  );
+  assert(!keys.some((k) => k.includes("alias/aws/")));
+  assert(!keys.some((k) => k.includes(":aws:policy/")));
+  const e1 = regionOf(t.written("summary")!, "us-east-1");
+  assertEquals(e1.awsManagedSkipped, 1);
+
+  const all = setup(account(handlers), {
+    args: { onlyRegions: ["us-east-1"], includeAwsManaged: true },
+  });
+  await all.run();
+  assert(all.scan().rows.some((r) => r.resourceKey.includes("alias/aws/ssm")));
 });
 
 Deno.test("an account-level failure throws a clear error", async () => {
@@ -694,4 +866,230 @@ Deno.test("globalRegionOf matches prefixes and exact names", () => {
   assertEquals(globalRegionOf("AWS::Route53Resolver::ResolverRule"), null);
   assertEquals(globalRegionOf("AWS::GlobalAccelerator::Listener"), "us-west-2");
   assertEquals(globalRegionOf("AWS::EC2::VPC"), null);
+});
+
+Deno.test("awsProvided recognises AWS's resources and leaves the account's", () => {
+  const row = (type: string, identifier: string, properties = {}) =>
+    rowFromCloudControl(
+      type,
+      "af-south-1",
+      identifier,
+      properties,
+      ACCOUNT,
+      null,
+    );
+  const cases: [ReturnType<typeof row>, boolean][] = [
+    [
+      row("AWS::IAM::ManagedPolicy", "arn:aws:iam::aws:policy/ReadOnlyAccess"),
+      true,
+    ],
+    [
+      row("AWS::IAM::ManagedPolicy", `arn:aws:iam::${ACCOUNT}:policy/mine`),
+      false,
+    ],
+    [
+      row("AWS::EC2::PrefixList", "pl-1", {
+        Arn: "arn:aws:ec2:af-south-1:aws:prefix-list/pl-1",
+      }),
+      true,
+    ],
+    [
+      row(
+        "AWS::SSM::PatchBaseline",
+        "arn:aws:ssm:af-south-1:999988887777:patchbaseline/pb-1",
+      ),
+      true,
+    ],
+    [
+      row(
+        "AWS::CloudFormation::PublicTypeVersion",
+        "arn:aws:cloudformation:af-south-1::type/resource/x/Y/1.0.0",
+      ),
+      true,
+    ],
+    [row("AWS::S3::Bucket", "bucket", { Arn: "arn:aws:s3:::bucket" }), false],
+    [
+      row("AWS::Organizations::Organization", "o-1", {
+        Arn: "arn:aws:organizations::999988887777:organization/o-1",
+      }),
+      false,
+    ],
+    [
+      row("AWS::CodeDeploy::DeploymentConfig", "CodeDeployDefault.AllAtOnce"),
+      true,
+    ],
+    [row("AWS::CodeDeploy::DeploymentConfig", "Mine.AllAtOnce"), false],
+    [row("AWS::ElastiCache::ParameterGroup", "default.redis7"), true],
+    [row("AWS::ECS::CapacityProvider", "FARGATE_SPOT"), true],
+    [row("AWS::ECS::CapacityProvider", "my-asg-provider"), false],
+    [row("AWS::EC2::VPC", "vpc-1"), false],
+    [row("AWS::SSM::Document", "AWS-RunShellScript"), true],
+    [row("AWS::SSM::Document", "AmazonCloudWatch-ManageAgent"), true],
+    [row("AWS::SSM::Document", "deploy-app"), false],
+    [row("AWS::CodePipeline::CustomActionType", "Source|S3|1"), true],
+    [row("AWS::CodePipeline::CustomActionType", "Build|MyJenkins|1"), false],
+    [row("AWS::Athena::WorkGroup", "primary"), false],
+  ];
+  for (const [r, expected] of cases) {
+    assertEquals(awsProvided(r, ACCOUNT) !== null, expected, r.resourceKey);
+  }
+});
+
+Deno.test("classifyListError sorts the errors real accounts return", () => {
+  const cases: [string, string, string | null][] = [
+    [
+      "InvalidRequestException",
+      "Missing or invalid ResourceModel property in AWS::EC2::Route list handler request input. Required property:  (#: required key [RouteTableId] not found)",
+      "unlistable",
+    ],
+    [
+      "GeneralServiceException",
+      "Handler returned status FAILED: Unable to marshall request to JSON: Parameter 'apiId' must not be null",
+      "unlistable",
+    ],
+    [
+      "InvalidRequestException",
+      "Handler returned status FAILED: 1 validation error detected: Value null at 'serviceNamespace' failed to satisfy constraint",
+      "unlistable",
+    ],
+    [
+      "InvalidRequestException",
+      "Handler returned status FAILED: AutoScalingGroupName is required to list LifecycleHooks.",
+      "unlistable",
+    ],
+    [
+      "GeneralServiceException",
+      "Handler returned status FAILED: AcceleratorArn is required argument",
+      "unlistable",
+    ],
+    [
+      "InvalidRequestException",
+      "Error executing request, Exception : Job Queue must be provided.",
+      "unlistable",
+    ],
+    [
+      "InvalidRequestException",
+      "Invalid request provided: Your account has not subscribed to this service yet",
+      "absent",
+    ],
+    [
+      "AccessDeniedException",
+      "Please complete AWS Audit Manager setup from home page to enable this action in this account.",
+      "absent",
+    ],
+    [
+      "ResourceNotFoundException",
+      "Handler returned status FAILED: The subscription does not exist. (Service: Shield)",
+      "absent",
+    ],
+    [
+      "GeneralServiceException",
+      "Failed to list Cost Categories: Linked account doesn't have access to cost category.",
+      "absent",
+    ],
+    [
+      "AccessDeniedException",
+      `User: arn:aws:iam::${ACCOUNT}:user/ro is not authorized to perform: b2bi:ListProfiles because no identity-based policy allows the b2bi:ListProfiles action`,
+      "denied",
+    ],
+    [
+      "GeneralServiceException",
+      `User: arn:aws:iam::${ACCOUNT}:user/ro is not authorized to perform: b2bi:ListTransformers because no identity-based policy allows the b2bi:ListTransformers action`,
+      "denied",
+    ],
+    [
+      "AccessDeniedException",
+      "You don't have permissions to access this resource. (Service: Organizations)",
+      "denied",
+    ],
+    [
+      "TypeNotFoundException",
+      "The type 'AWS::Foo::Bar' cannot be found.",
+      "absent",
+    ],
+    [
+      "InvalidRequestException",
+      'Handler returned status FAILED: Account not initialized Response body: {"__type":"com.amazon.drs#UninitializedAccountException"}',
+      "absent",
+    ],
+    [
+      "GeneralServiceException",
+      "No default admin could be found for account in Region af-south-1",
+      "absent",
+    ],
+    [
+      "InvalidRequestException",
+      "The request is rejected because no detector was found for your account.",
+      "absent",
+    ],
+    [
+      "GeneralServiceException",
+      "Lightsail is setting up this region for your account, please try again later.",
+      "absent",
+    ],
+    [
+      "HandlerInternalFailureException",
+      "Received an UnknownHostException when attempting to interact with a service.",
+      "absent",
+    ],
+    [
+      "InvalidRequestException",
+      "List operation is not supported for AWS::S3::MultiRegionAccessPointPolicy.",
+      "unlistable",
+    ],
+    [
+      "GeneralServiceException",
+      "The LoadBalancer undefined does not exist",
+      "unlistable",
+    ],
+    [
+      "GeneralServiceException",
+      "Handler returned status FAILED: Unauthorized (Service: ObservabilityAdmin, Status Code: 401)",
+      "denied",
+    ],
+    [
+      "GeneralServiceException",
+      "Handler returned status FAILED: The security token included in the request is invalid (Service: Glue)",
+      "denied",
+    ],
+    [
+      "GeneralServiceException",
+      "Error occurred during operation 'ListPolicyGrants'.",
+      null,
+    ],
+    ["ThrottlingException", "Rate exceeded", null],
+    ["HandlerInternalFailureException", "Internal failure", null],
+  ];
+  for (const [name, message, expected] of cases) {
+    assertEquals(
+      classifyListError(awsError(name, message))?.kind ?? null,
+      expected,
+      message,
+    );
+  }
+  const d = classifyListError(awsError("AccessDeniedException", cases[10][1]));
+  assertEquals(d, {
+    kind: "denied",
+    reason: "b2bi:ListProfiles not allowed",
+    identityPolicy: true,
+  });
+});
+
+Deno.test("a handler that rejects the page size is listed with its own default", async () => {
+  const fake = account({
+    "cc:*:ListResources": (i, s) => {
+      if (i.TypeName === "AWS::Lambda::Function" && i.MaxResults === 100) {
+        throw awsError(
+          "InvalidRequestException",
+          "1 validation error detected: Value '100' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to 25",
+        );
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake, { args: { onlyRegions: ["us-east-1"] } });
+  await t.run();
+  const calls = fake.ccCallsFor("AWS::Lambda::Function");
+  assertEquals(calls.map((c) => c.input.MaxResults), [100, undefined]);
+  assertEquals(regionOf(t.written("summary")!, "us-east-1").typeErrors, 0);
 });

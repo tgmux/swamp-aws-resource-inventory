@@ -69,6 +69,7 @@ One definition per account; a workflow can `forEach` over them.
 | `onlyRegions`        | all     | Read only these regions (testing, a quick look). The scan is then never marked complete.                          |
 | `onlyTypes`          | all     | Sweep only types starting with these prefixes, e.g. `AWS::EC2::`. Removal marking is limited to those types.      |
 | `includeGlobal`      | `true`  | Read account-wide types into region `global`.                                                                     |
+| `includeAwsManaged`  | `false` | Keep resources AWS owns or provides in every account (see below).                                                 |
 | `refreshCatalog`     | `false` | Rebuild the cached type catalog now.                                                                              |
 | `catalogMaxAgeDays`  | 7       | Rebuild the catalog when it is older than this.                                                                   |
 
@@ -117,9 +118,10 @@ region's resources reappear under the new source's keys and type names.
 ## Output in swamp
 
 - `scan` (`summary`): scan ID, per-region source, completeness, counts, fallback
-  reason and up to 10 errors; inserted, updated and removed counts.
-- `catalog` (`type-catalog`): the cached type list and the types learned to be
-  unlistable.
+  reason and up to 20 errors; `deniedTypes`; inserted, updated and removed
+  counts.
+- `catalog` (`type-catalog`): the cached type list, the types learned to be
+  unlistable, and the types the credentials' own policies deny.
 
 ## Things to know
 
@@ -130,14 +132,35 @@ region's resources reappear under the new source's keys and type names.
 - **Coverage.** Resource Explorer and Cloud Control each support types the other
   doesn't. Types that need a parent are not swept, so some child resources
   (routes, for example) appear only through Resource Explorer.
-- **Noise.** Every region has default and AWS-owned resources (the default VPC,
-  default security groups, AWS-managed prefix lists), and they are inventoried
-  like anything else.
+- **AWS-owned resources are left out.** Cloud Control lists, in every region,
+  things AWS provides to every account: managed IAM policies, AWS-managed prefix
+  lists, public CloudFormation types, default patch baselines and parameter
+  groups, `alias/aws/*` KMS aliases, the `FARGATE` capacity providers. Resource
+  Explorer never returns them, so the sweep drops them too: anything whose ARN
+  belongs to `aws` or to another account, a regional ARN with no account, and a
+  short list of AWS's naming patterns. Set `includeAwsManaged` to keep them. The
+  account's own defaults (default VPC, default security groups) are real
+  resources and are kept. A few AWS-provided items with nothing to tell them
+  apart (CloudFront managed policies, CodePipeline's built-in action types)
+  still appear.
 - **S3 buckets** come from the account-wide sweep, so their region is `global`
   when swept by Cloud Control.
-- **Errors.** Some services error on listing in accounts or regions where they
-  were never set up. A type that errors leaves its region incomplete; see the
-  `errors` in the summary or in `scans.regions`.
+- **How failed listings are treated.** The sweep sorts them:
+  - _needs a parent_ (`... is required`, `Value null at ...`): learned and
+    skipped from then on;
+  - _service never set up here_ (`not subscribed`, `complete ... setup`):
+    nothing to list, so the type counts as read and empty;
+  - _permission denied_: reported in `deniedTypes` and not counted as an error.
+    When the credentials' own policy lacks the permission, the type is skipped
+    on later runs until the catalog is rebuilt; an SCP denial may be regional,
+    so it is retried everywhere. Resources of denied types are not inventoried:
+    grant the permission to include them;
+  - anything else (throttling that outlasts retries, handler failures, timeouts)
+    is an error and leaves the region incomplete.
+- **Completeness.** A region is complete when every type the credentials may
+  list was read. A region where nothing at all could be listed is never
+  complete, and a scan in which nothing could be listed anywhere fails, so bad
+  permissions can't make the inventory look empty.
 
 ## Permissions
 
