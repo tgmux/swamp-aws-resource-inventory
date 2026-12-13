@@ -929,6 +929,10 @@ Deno.test("awsProvided recognises AWS's resources and leaves the account's", () 
     [row("AWS::CodePipeline::CustomActionType", "Source|S3|1"), true],
     [row("AWS::CodePipeline::CustomActionType", "Build|MyJenkins|1"), false],
     [row("AWS::Athena::WorkGroup", "primary"), false],
+    [row("AWS::GameLift::Location", "us-east-1-mia-2"), true],
+    [row("AWS::GameLift::Location", "custom-office"), false],
+    [row("AWS::IoT::DomainConfiguration", "iot:Data-ATS"), true],
+    [row("AWS::SecurityAgent::SecurityRequirementPack", "srp-am-base"), true],
   ];
   for (const [r, expected] of cases) {
     assertEquals(awsProvided(r, ACCOUNT) !== null, expected, r.resourceKey);
@@ -1092,4 +1096,53 @@ Deno.test("a handler that rejects the page size is listed with its own default",
   const calls = fake.ccCallsFor("AWS::Lambda::Function");
   assertEquals(calls.map((c) => c.input.MaxResults), [100, undefined]);
   assertEquals(regionOf(t.written("summary")!, "us-east-1").typeErrors, 0);
+});
+
+Deno.test("throttled types get one more, unhurried try at the end", async () => {
+  let throttle = true;
+  const fake = account({
+    "cc:*:ListResources": (i, s) => {
+      if (i.TypeName === "AWS::Lambda::Function" && throttle) {
+        throttle = false;
+        throw awsError("ThrottlingException", "Rate exceeded");
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake, { args: { onlyRegions: ["us-east-1"] } });
+  await t.run();
+  assertEquals(fake.ccCallsFor("AWS::Lambda::Function").length, 2);
+  assertEquals(regionOf(t.written("summary")!, "us-east-1").typeErrors, 0);
+});
+
+Deno.test("a type throttled twice is an error", async () => {
+  const fake = account({
+    "cc:*:ListResources": (i, s) => {
+      if (i.TypeName === "AWS::Lambda::Function") {
+        throw awsError("ThrottlingException", "Rate exceeded");
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake, { args: { onlyRegions: ["us-east-1"] } });
+  await t.run();
+  assertEquals(fake.ccCallsFor("AWS::Lambda::Function").length, 2);
+  assertEquals(regionOf(t.written("summary")!, "us-east-1").typeErrors, 1);
+});
+
+Deno.test("known parent-needing types are never called", async () => {
+  const fake = account({
+    "cfn:us-east-2:ListTypes": (i) => ({
+      TypeSummaries: (i.ProvisioningType === "FULLY_MUTABLE"
+        ? [...TYPES, "AWS::DataZone::PolicyGrant"]
+        : []).map((TypeName) => ({ TypeName })),
+    }),
+  });
+  const t = setup(fake);
+  await t.run();
+  assertEquals(fake.ccCallsFor("AWS::DataZone::PolicyGrant").length, 0);
+  assert(
+    "AWS::DataZone::PolicyGrant" in
+      (t.written("type-catalog")!.unlistable as Record<string, string>),
+  );
 });

@@ -39,6 +39,7 @@ import {
   type Resource,
   type ScanClient,
   sdkClients,
+  THROTTLED,
 } from "./_lib/aws.ts";
 import {
   checkSchemaName,
@@ -291,6 +292,7 @@ export function rowFromExplorer(
 const AWS_PROVIDED_NAMES: Record<string, RegExp> = {
   "AWS::AppConfig::DeploymentStrategy": /^AppConfig\./,
   "AWS::Athena::DataCatalog": /^AwsDataCatalog$/,
+  "AWS::Bedrock::IntelligentPromptRouter": /default-prompt-router\//,
   "AWS::Cassandra::Keyspace": /^system/,
   // Built-in and partner action types every account sees: Category|Provider|Version.
   "AWS::CodePipeline::CustomActionType": new RegExp(
@@ -336,6 +338,9 @@ const AWS_PROVIDED_NAMES: Record<string, RegExp> = {
   "AWS::ElastiCache::ParameterGroup": /^default\./,
   "AWS::ElastiCache::User": /^default(\.|$)/,
   "AWS::ElastiCache::UserGroup": /^default(\.|$)/,
+  // AWS's locations; only custom ones belong to the account.
+  "AWS::GameLift::Location": /^(?!custom-)/,
+  "AWS::IoT::DomainConfiguration": /^iot:/,
   "AWS::KMS::Alias": /^alias\/aws\//,
   "AWS::MemoryDB::ACL": /^open-access$/,
   "AWS::MemoryDB::ParameterGroup": /^default\./,
@@ -345,6 +350,7 @@ const AWS_PROVIDED_NAMES: Record<string, RegExp> = {
   "AWS::RDS::DBParameterGroup": /^default\./,
   "AWS::RDS::OptionGroup": /^default:/,
   "AWS::Redshift::ClusterParameterGroup": /^default\./,
+  "AWS::SecurityAgent::SecurityRequirementPack": /^srp-am-/,
   "AWS::SSM::PatchBaseline": /^AWS-/,
   // SSM refuses customer document names starting with these.
   "AWS::SSM::Document": /^(aws|amazon|amzn)/i,
@@ -793,7 +799,9 @@ export const behavior = {
           let count = 0;
           const cc = clients.cloudControl(region);
           try {
-            await mapPool(types, args.typeConcurrency ?? 8, async (type) => {
+            /** Types throttled past the SDK's retries, tried again at the end. */
+            const throttled: string[] = [];
+            const listOne = async (type: string, retry: boolean) => {
               if (unlistable.has(type) || denied.has(type)) {
                 if (denied.has(type)) typesDenied++;
                 return;
@@ -840,12 +848,23 @@ export const behavior = {
                   if (outcome.identityPolicy) denied.set(type, outcome.reason);
                   break;
                 case "error":
+                  if (!retry && THROTTLED.test(outcome.error)) {
+                    throttled.push(type);
+                    break;
+                  }
                   typeErrors++;
                   if (errors.length < MAX_ERRORS) {
                     errors.push({ type, error: outcome.error });
                   }
               }
-            });
+            };
+            await mapPool(
+              types,
+              args.typeConcurrency ?? 8,
+              (type) => listOne(type, false),
+            );
+            // One at a time, once the region's burst is over.
+            for (const type of throttled) await listOne(type, true);
           } finally {
             cc.destroy();
           }

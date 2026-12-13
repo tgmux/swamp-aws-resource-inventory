@@ -155,8 +155,9 @@ region's resources reappear under the new source's keys and type names.
     on later runs until the catalog is rebuilt; an SCP denial may be regional,
     so it is retried everywhere. Resources of denied types are not inventoried:
     grant the permission to include them;
-  - anything else (throttling that outlasts retries, handler failures, timeouts)
-    is an error and leaves the region incomplete.
+  - anything else (throttling that outlasts the retries and one more unhurried
+    try at the end of the region, handler failures, timeouts) is an error and
+    leaves the region incomplete.
 - **Completeness.** A region is complete when every type the credentials may
   list was read. A region where nothing at all could be listed is never
   complete, and a scan in which nothing could be listed anywhere fails, so bad

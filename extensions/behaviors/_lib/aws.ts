@@ -332,6 +332,10 @@ const NOT_SET_UP = new RegExp(
     "Access Grants Instance does not exist",
     "is setting up this region",
     "TelemetryEnrichmentStatus is not found",
+    "isn't enabled",
+    "region is not supported",
+    // AWS's own handler can't reach the service here (retired or absent).
+    "Unable to execute HTTP request: Connect to",
     // The service has no endpoint in this region.
     "UnknownHostException",
   ].join("|"),
@@ -351,6 +355,7 @@ const NEEDS_INPUT = new RegExp(
     "List operation is not supported",
     "should be one of ARN or Type Name",
     "undefined does not exist",
+    "Invalid request provided: Missing",
   ].join("|"),
   "i",
 );
@@ -368,7 +373,19 @@ const DENIED = new RegExp(
 );
 
 /** A handler rejecting the page size: some allow at most 20 or 50. */
-const PAGE_SIZE = /maxResults|max (records|results)/i;
+const PAGE_SIZE = /maxResults|pageSize|max (records|results)/i;
+
+/** Throttling that outlasted the SDK's retries. */
+export const THROTTLED = /Throttl|Rate exceeded/i;
+
+/**
+ * Types whose list call needs a parent but fails with a generic error, so the
+ * message can't tell.
+ */
+const NEEDS_PARENT_TYPES = new Set([
+  "AWS::DataZone::PolicyGrant",
+  "AWS::DataZone::ProjectProfile",
+]);
 
 /** Classify a failed list call; null means a genuine error. */
 export function classifyListError(
@@ -406,6 +423,9 @@ export async function listType(
     identifier: string;
     properties: Record<string, unknown>;
   }[] = [];
+  if (NEEDS_PARENT_TYPES.has(typeName)) {
+    return { kind: "unlistable", reason: "list needs a parent resource" };
+  }
   let NextToken: string | undefined;
   // Left to the handler's own default once it has rejected 100.
   let MaxResults: number | undefined = 100;
