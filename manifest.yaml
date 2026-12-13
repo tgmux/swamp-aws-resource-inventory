@@ -1,0 +1,21 @@
+manifestVersion: 1
+name: "@dodgy-cloud/aws-resource-inventory"
+version: "2026.12.13.1"
+description: |
+  Inventories every resource in an AWS account, across every enabled region,
+  into Postgres. Uses AWS Resource Explorer where the account has an index
+  with an unfiltered default view, and falls back to a Cloud Control sweep of
+  every resource type everywhere else. Regions are discovered, not listed.
+license: MIT
+repository: https://github.com/tgmux/swamp-aws-resource-inventory
+labels:
+  - aws
+  - inventory
+  - postgres
+  - resource-explorer
+  - cloud-control
+behaviors:
+  - aws_resource_inventory.ts
+additionalFiles:
+  - README.md
+  - LICENSE
