@@ -333,6 +333,7 @@ const NOT_SET_UP = new RegExp(
     "is setting up this region",
     "TelemetryEnrichmentStatus is not found",
     "isn't enabled",
+    "Invoking account is not enabled",
     "region is not supported",
     // AWS's own handler can't reach the service here (retired or absent).
     "Unable to execute HTTP request: Connect to",
@@ -366,6 +367,7 @@ const DENIED = new RegExp(
     "don't have permissions?",
     "AccessDenied",
     "status FAILED: (Unauthorized|Forbidden)",
+    "Not authorized to make this request",
     // Seen for services the account can't use in an opt-in region.
     "security token included in the request is invalid",
   ].join("|"),
