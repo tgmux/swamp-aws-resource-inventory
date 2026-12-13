@@ -141,8 +141,8 @@ region's resources reappear under the new source's keys and type names.
   short list of AWS's naming patterns. Set `includeAwsManaged` to keep them. The
   account's own defaults (default VPC, default security groups) are real
   resources and are kept. A few AWS-provided items with nothing to tell them
-  apart (CloudFront managed policies, CodePipeline's built-in action types)
-  still appear.
+  apart (CloudFront managed policies, partners' public SSM documents) still
+  appear.
 - **S3 buckets** come from the account-wide sweep, so their region is `global`
   when swept by Cloud Control.
 - **How failed listings are treated.** The sweep sorts them:
