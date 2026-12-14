@@ -17,6 +17,8 @@ import {
 import {
   GetDefaultViewCommand,
   type GetDefaultViewCommandOutput,
+  GetIndexCommand,
+  type GetIndexCommandOutput,
   GetViewCommand,
   type GetViewCommandOutput,
   type Index,
@@ -202,17 +204,45 @@ export async function listIndexes(
   return indexes;
 }
 
+/** A Resource Explorer index's state, and for an aggregator the regions it holds. */
+export interface IndexCheck {
+  state: string;
+  /** Regions an aggregator holds, besides its own; empty for a local index. */
+  replicatingFrom: string[];
+}
+
+/**
+ * The state of the index in the client's region. Only an ACTIVE index has
+ * finished building; one being created, updated or deleted can return a
+ * partial listing.
+ */
+export async function indexState(
+  re: ScanClient,
+  signal?: AbortSignal,
+): Promise<IndexCheck> {
+  const out = await re.send<GetIndexCommandOutput>(
+    new GetIndexCommand({}),
+    { abortSignal: signal },
+  );
+  return {
+    state: out.State ?? "UNKNOWN",
+    replicatingFrom: out.ReplicatingFrom ?? [],
+  };
+}
+
 /** A Resource Explorer view the scan can list from, or why it can't. */
 export type ViewCheck =
   | { usable: true; viewArn: string; includesTags: boolean }
   | { usable: false; reason: string };
 
 /**
- * The region's default view, if it lists everything: a view with a filter
- * would silently hide resources, so it is not used.
+ * The region's default view, if it lists exactly this account: a view with a
+ * filter would silently hide resources, and one scoped to an organization or
+ * OU would list other accounts', so neither is used.
  */
 export async function defaultView(
   re: ScanClient,
+  accountId: string,
   signal?: AbortSignal,
 ): Promise<ViewCheck> {
   const dv = await re.send<GetDefaultViewCommandOutput>(
@@ -229,6 +259,13 @@ export async function defaultView(
     return {
       usable: false,
       reason: `default view has a filter (${filter})`,
+    };
+  }
+  const scope = view.View?.Scope;
+  if (scope && !scope.endsWith(`:iam::${accountId}:root`)) {
+    return {
+      usable: false,
+      reason: `default view covers more than this account (${scope})`,
     };
   }
   return {
@@ -303,9 +340,11 @@ export type TypeListing =
   | { kind: "unlistable"; reason: string }
   /**
    * The type does not exist in this region, or its service was never set up
-   * here, so there is nothing of it to list.
+   * here, so there is nothing of it to list. `confirmed` is false when the
+   * error only suggests it (the endpoint couldn't be reached, say): then rows
+   * already stored for the type are left as they are.
    */
-  | { kind: "absent" }
+  | { kind: "absent"; confirmed: boolean }
   /**
    * Not allowed to list. `identityPolicy` is true when the caller's own
    * policies lack the permission, which holds in every region; otherwise
@@ -332,9 +371,20 @@ const NOT_SET_UP = new RegExp(
     "Access Grants Instance does not exist",
     "is setting up this region",
     "TelemetryEnrichmentStatus is not found",
-    "isn't enabled",
     "Invoking account is not enabled",
     "region is not supported",
+  ].join("|"),
+  "i",
+);
+
+/**
+ * Errors that usually mean the service isn't here, but can also be a passing
+ * network failure or something else being disabled: nothing is listed, and
+ * nothing already stored is marked removed.
+ */
+const PROBABLY_ABSENT = new RegExp(
+  [
+    "isn't enabled",
     // AWS's own handler can't reach the service here (retired or absent).
     "Unable to execute HTTP request: Connect to",
     // The service has no endpoint in this region.
@@ -342,6 +392,10 @@ const NOT_SET_UP = new RegExp(
   ].join("|"),
   "i",
 );
+
+/** A server-side failure: never read as "needs a parent". */
+const SERVER_FAULT =
+  /Status Code: 5\d\d\b|^(InternalFailure|InternalServerError|ServiceInternalError|ServiceUnavailable)/i;
 
 /** Errors saying the list call needs input, such as a parent's ID. */
 const NEEDS_INPUT = new RegExp(
@@ -395,12 +449,16 @@ export function classifyListError(
 ): Exclude<TypeListing, { kind: "listed" } | { kind: "error" }> | null {
   const name = errorName(e) ?? "";
   const text = errorText(e);
-  if (name === "TypeNotFoundException") return { kind: "absent" };
+  if (name === "TypeNotFoundException") {
+    return { kind: "absent", confirmed: true };
+  }
   if (name === "UnsupportedActionException") {
     return { kind: "unlistable", reason: "no list handler" };
   }
   // Checked before denial: some services answer "access denied" until set up.
-  if (NOT_SET_UP.test(text)) return { kind: "absent" };
+  if (NOT_SET_UP.test(text)) return { kind: "absent", confirmed: true };
+  if (PROBABLY_ABSENT.test(text)) return { kind: "absent", confirmed: false };
+  if (SERVER_FAULT.test(name) || SERVER_FAULT.test(text)) return null;
   if (NEEDS_INPUT.test(text)) {
     return { kind: "unlistable", reason: "list needs a parent resource" };
   }

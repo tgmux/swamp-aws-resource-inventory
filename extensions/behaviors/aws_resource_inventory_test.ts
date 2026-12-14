@@ -198,12 +198,14 @@ function account(overrides: Record<string, Handler> = {}): FakeAws {
     "re:us-east-2:ListIndexes": () => ({
       Indexes: [{ Region: "us-east-2", Type: "LOCAL" }],
     }),
+    "re:*:GetIndex": () => ({ State: "ACTIVE", Type: "LOCAL" }),
     "re:us-east-2:GetDefaultView": () => ({ ViewArn: VIEW_E2 }),
     "re:*:GetView": (i) => ({
       View: {
         ViewArn: i.ViewArn,
         Filters: { FilterString: "" },
         IncludedProperties: [{ Name: "tags" }],
+        Scope: `arn:aws:iam::${ACCOUNT}:root`,
       },
     }),
     "re:us-east-2:ListResources": explorerResources,
@@ -334,14 +336,33 @@ Deno.test("auto: Resource Explorer where indexed, Cloud Control elsewhere, globa
     t.row(`cloudcontrol:${ACCOUNT}:us-west-2:AWS::EC2::VPC:vpc-us-west-2`),
   );
 
-  // Whole regions covered: so absent rows there will be marked removed.
-  const covered = t.scan().covered.map((c) => JSON.stringify(c)).sort();
+  // Resource Explorer covers its region's explorer rows; the sweep covers
+  // exactly the types it read. The disabled region isn't touched.
+  const covered = t.scan().covered.map((c) =>
+    JSON.stringify({ ...c, types: c.types?.toSorted() })
+  ).sort();
   assertEquals(covered, [
-    JSON.stringify({ region: "af-south-1" }),
-    JSON.stringify({ region: "global" }),
-    JSON.stringify({ region: "us-east-1" }),
-    JSON.stringify({ region: "us-east-2" }),
-    JSON.stringify({ region: "us-west-2" }),
+    JSON.stringify({
+      region: "global",
+      source: "cloud-control",
+      types: ["AWS::GlobalAccelerator::Accelerator"],
+    }),
+    JSON.stringify({
+      region: "global",
+      source: "cloud-control",
+      types: ["AWS::IAM::Role", "AWS::S3::Bucket"],
+    }),
+    JSON.stringify({
+      region: "us-east-1",
+      source: "cloud-control",
+      types: ["AWS::EC2::VPC", "AWS::Lambda::Function"],
+    }),
+    JSON.stringify({ region: "us-east-2", source: "resource-explorer" }),
+    JSON.stringify({
+      region: "us-west-2",
+      source: "cloud-control",
+      types: ["AWS::EC2::VPC", "AWS::Lambda::Function"],
+    }),
   ]);
 
   // The parent-needing type is learned as unlistable.
@@ -455,6 +476,11 @@ Deno.test("an aggregator index serves every indexed region in one listing", asyn
         { Region: "us-east-2", Type: "LOCAL" },
       ],
     }),
+    "re:us-east-1:GetIndex": () => ({
+      State: "ACTIVE",
+      Type: "AGGREGATOR",
+      ReplicatingFrom: ["us-east-2"],
+    }),
     "re:us-east-1:GetDefaultView": () => ({ ViewArn: VIEW_E1 }),
     "re:us-east-1:ListResources": () => ({
       Resources: [
@@ -543,7 +569,7 @@ Deno.test("onlyTypes and onlyRegions never claim whole coverage", async () => {
   const s = t.written("summary")!;
   assertEquals(s.complete, false);
   assertEquals(t.scan().covered, [
-    { region: "us-west-2", types: ["AWS::EC2::VPC"] },
+    { region: "us-west-2", source: "cloud-control", types: ["AWS::EC2::VPC"] },
   ]);
   assertEquals(fake.ccCallsFor("AWS::IAM::Role").length, 0);
   assertEquals(fake.callsTo("re", "ListIndexes").length, 0);
@@ -808,6 +834,239 @@ Deno.test("refuses a schema name that isn't a plain identifier", async () => {
   assertStringIncludes(error.message, "databaseSchema");
 });
 
+const covers = (t: { scan: () => ScanWrite }, region: string, type?: string) =>
+  t.scan().covered.some((c) =>
+    c.region === region && (!type || !c.types || c.types.includes(type))
+  );
+
+Deno.test("a denied type is never covered, so its stored rows stay", async () => {
+  for (const reason of ["identity", "scp"]) {
+    const fake = account({
+      "cc:*:ListResources": (i, s) => {
+        if (i.TypeName === "AWS::Lambda::Function") {
+          throw reason === "identity"
+            ? identityDenial("lambda:ListFunctions")
+            : awsError(
+              "AccessDeniedException",
+              "not authorized to perform: lambda:ListFunctions with an explicit deny in a service control policy",
+            );
+        }
+        return baseCc(i, s);
+      },
+    });
+    const t = setup(fake);
+    await t.run();
+    for (const r of ["us-east-1", "us-west-2"]) {
+      assert(covers(t, r, "AWS::EC2::VPC"), r);
+      assert(!covers(t, r, "AWS::Lambda::Function"), `${reason} ${r}`);
+    }
+  }
+});
+
+Deno.test("when every account-wide type is denied, no global row is touched", async () => {
+  const fake = account({
+    "cc:*:ListResources": (i, s) => {
+      if (globalRegionOf(i.TypeName as string)) {
+        throw identityDenial("iam:ListRoles");
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake);
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(regionOf(s, "global").complete, false);
+  assert(!covers(t, "global"));
+});
+
+Deno.test("an unlistable type is never covered", async () => {
+  const t = setup(account());
+  await t.run();
+  assert(!covers(t, "us-east-1", "AWS::EC2::Route"));
+});
+
+Deno.test("a network failure is not taken as proof a service is absent", async () => {
+  const fake = account({
+    "cc:us-east-1:ListResources": (i, s) => {
+      if (i.TypeName === "AWS::Lambda::Function") {
+        throw awsError(
+          "GeneralServiceException",
+          "Unable to execute HTTP request: Connect to lambda.us-east-1.amazonaws.com:443 failed: connect timed out",
+        );
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake);
+  await t.run();
+  assert(!covers(t, "us-east-1", "AWS::Lambda::Function"));
+  assert(covers(t, "us-west-2", "AWS::Lambda::Function"));
+});
+
+Deno.test("a server error is an error, not a type that needs a parent", async () => {
+  const fake = account({
+    "cc:us-west-2:ListResources": (i, s) => {
+      if (i.TypeName === "AWS::Lambda::Function") {
+        throw awsError(
+          "GeneralServiceException",
+          "Handler returned status FAILED: Authentication is required (Service: Lambda, Status Code: 500, Request ID: x)",
+        );
+      }
+      return baseCc(i, s);
+    },
+  });
+  const t = setup(fake);
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(regionOf(s, "us-west-2").typeErrors, 1);
+  const unlistable = t.written("type-catalog")!.unlistable as Record<
+    string,
+    string
+  >;
+  assertEquals(unlistable["AWS::Lambda::Function"], undefined);
+  assert(!covers(t, "us-west-2", "AWS::Lambda::Function"));
+});
+
+Deno.test("an index that isn't ACTIVE is not used", async () => {
+  const fake = account({
+    "re:us-east-2:GetIndex": () => ({ State: "UPDATING", Type: "LOCAL" }),
+  });
+  const t = setup(fake);
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(s.resourceExplorerRegions, []);
+  assertStringIncludes(
+    regionOf(s, "us-east-2").fallbackReason as string,
+    "index is UPDATING",
+  );
+  assertEquals(fake.callsTo("re", "ListResources").length, 0);
+});
+
+Deno.test("an aggregator serves only the regions that replicate to it", async () => {
+  const fake = account({
+    "re:us-east-2:ListIndexes": () => ({
+      Indexes: [
+        { Region: "us-east-1", Type: "AGGREGATOR" },
+        { Region: "us-east-2", Type: "LOCAL" },
+      ],
+    }),
+    "re:us-east-1:GetIndex": () => ({
+      State: "ACTIVE",
+      Type: "AGGREGATOR",
+      ReplicatingFrom: [],
+    }),
+    "re:us-east-1:GetDefaultView": () => ({ ViewArn: VIEW_E1 }),
+    "re:us-east-1:ListResources": () => ({
+      Resources: [{
+        Arn: `arn:aws:sqs:us-east-1:${ACCOUNT}:jobs`,
+        Region: "us-east-1",
+        ResourceType: "sqs:queue",
+      }],
+    }),
+  });
+  const t = setup(fake);
+  await t.run();
+  const s = t.written("summary")!;
+  // us-east-2's own index serves it; the aggregator only itself.
+  assertEquals(s.resourceExplorerRegions, ["us-east-1", "us-east-2"]);
+  assertEquals(fake.callsTo("re", "ListResources", "us-east-2").length, 1);
+});
+
+Deno.test("an empty Resource Explorer listing covers nothing", async () => {
+  const fake = account({
+    "re:us-east-2:ListResources": () => ({ Resources: [] }),
+  });
+  const t = setup(fake);
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(regionOf(s, "us-east-2").complete, false);
+  assert(!covers(t, "us-east-2"));
+});
+
+Deno.test("an organization-wide view is not used, and other accounts' rows never stored", async () => {
+  const fake = account({
+    "re:*:GetView": (i) => ({
+      View: {
+        ViewArn: i.ViewArn,
+        Filters: { FilterString: "" },
+        Scope: "arn:aws:organizations::999988887777:organization/o-abc",
+      },
+    }),
+  });
+  const t = setup(fake);
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(s.resourceExplorerRegions, []);
+  assertStringIncludes(
+    regionOf(s, "us-east-2").fallbackReason as string,
+    "more than this account",
+  );
+  assertEquals(
+    rowFromExplorer(
+      {
+        Arn: "arn:aws:sqs:us-east-1:444455556666:q",
+        Region: "us-east-1",
+        OwningAccountId: "444455556666",
+      },
+      ACCOUNT,
+      null,
+    ),
+    null,
+  );
+});
+
+Deno.test("S3 buckets come only from the global sweep", async () => {
+  const fake = account({
+    "re:us-east-2:ListResources": () => ({
+      Resources: [
+        ...explorerResources().Resources,
+        {
+          Arn: "arn:aws:s3:::example-bucket",
+          Region: "us-east-2",
+          ResourceType: "s3:bucket",
+          Service: "s3",
+        },
+      ],
+    }),
+  });
+  const t = setup(fake);
+  await t.run();
+  const buckets = t.scan().rows.filter((r) => r.service === "s3");
+  assertEquals(buckets.map((r) => r.region), ["global"]);
+});
+
+Deno.test("onlyTypes sweeps every region instead of using Resource Explorer", async () => {
+  const fake = account();
+  const t = setup(fake, { args: { onlyTypes: ["AWS::EC2::"] } });
+  await t.run();
+  const s = t.written("summary")!;
+  assertEquals(s.resourceExplorerRegions, []);
+  assertEquals(fake.callsTo("re", "ListResources").length, 0);
+  assertEquals(regionOf(s, "us-east-2").fallbackReason, "onlyTypes set");
+  for (const c of t.scan().covered) {
+    assertEquals(c.types, ["AWS::EC2::VPC"]);
+  }
+});
+
+Deno.test("a bad database URL fails before any AWS call", async () => {
+  const fake = account();
+  const t = setup(fake, {
+    globalArgs: { databaseUrl: "postgres://inv:S3cret@localhost:5x432/db" },
+  });
+  // The fake store would hide the real one, so pass none.
+  const error = await assertRejects(
+    () =>
+      behavior.methods.scan.execute(
+        { _clients: fake } as never,
+        t.context as never,
+      ),
+    Error,
+  );
+  assertStringIncludes(error.message, "databaseUrl");
+  assert(!error.message.includes("S3cret"));
+  assertEquals(fake.calls.length, 0);
+});
+
 Deno.test("row helpers: ARNs become keys, tags become a map", () => {
   const withArn = rowFromCloudControl(
     "AWS::ElasticLoadBalancingV2::LoadBalancer",
@@ -847,6 +1106,52 @@ Deno.test("row helpers: ARNs become keys, tags become a map", () => {
     plain.resourceKey,
     `cloudcontrol:${ACCOUNT}:us-east-1:AWS::EC2::VPC:vpc-1`,
   );
+
+  // Another resource's ARN (the role it uses) is never the key.
+  const usesRole = rowFromCloudControl(
+    "AWS::Config::ConfigurationRecorder",
+    "us-east-1",
+    "default",
+    { RoleARN: `arn:aws:iam::${ACCOUNT}:role/config` },
+    ACCOUNT,
+    null,
+  );
+  assertEquals(usesRole.arn, null);
+  assertEquals(
+    usesRole.resourceKey,
+    `cloudcontrol:${ACCOUNT}:us-east-1:AWS::Config::ConfigurationRecorder:default`,
+  );
+  const ownArnProp = rowFromCloudControl(
+    "AWS::Lambda::Function",
+    "us-east-1",
+    "fn",
+    {
+      Role: `arn:aws:iam::${ACCOUNT}:role/fn`,
+      FunctionArn: `arn:aws:lambda:us-east-1:${ACCOUNT}:function:fn`,
+    },
+    ACCOUNT,
+    null,
+  );
+  assertEquals(
+    ownArnProp.arn,
+    `arn:aws:lambda:us-east-1:${ACCOUNT}:function:fn`,
+  );
+
+  // A resource owned elsewhere gets a key naming this account too, so two
+  // accounts' scans don't take the row from each other.
+  const managed = rowFromCloudControl(
+    "AWS::IAM::ManagedPolicy",
+    "global",
+    "arn:aws:iam::aws:policy/ReadOnlyAccess",
+    {},
+    ACCOUNT,
+    null,
+  );
+  assertEquals(
+    managed.resourceKey,
+    `${ACCOUNT}|arn:aws:iam::aws:policy/ReadOnlyAccess`,
+  );
+  assertEquals(managed.arn, "arn:aws:iam::aws:policy/ReadOnlyAccess");
 
   assertEquals(rowFromExplorer({ Region: "us-east-1" }, ACCOUNT, null), null);
   assertEquals(
@@ -1093,11 +1398,35 @@ Deno.test("classifyListError sorts the errors real accounts return", () => {
     ],
     ["ThrottlingException", "Rate exceeded", null],
     ["HandlerInternalFailureException", "Internal failure", null],
+    [
+      "GeneralServiceException",
+      "Handler returned status FAILED: Authentication is required (Service: Lambda, Status Code: 500, Request ID: x)",
+      null,
+    ],
+    ["InternalFailure", "An internal error occurred: Missing value", null],
   ];
   for (const [name, message, expected] of cases) {
     assertEquals(
       classifyListError(awsError(name, message))?.kind ?? null,
       expected,
+      message,
+    );
+  }
+  // Absence is only certain when the error says so.
+  const sure = classifyListError(
+    awsError("InvalidRequestException", "Your account is not subscribed"),
+  );
+  assertEquals(sure, { kind: "absent", confirmed: true });
+  for (
+    const message of [
+      "Unable to execute HTTP request: Connect to x.amazonaws.com:443 failed",
+      "java.net.UnknownHostException: x.me-south-1.amazonaws.com",
+      "Key 'abc' isn't enabled",
+    ]
+  ) {
+    assertEquals(
+      classifyListError(awsError("GeneralServiceException", message)),
+      { kind: "absent", confirmed: false },
       message,
     );
   }

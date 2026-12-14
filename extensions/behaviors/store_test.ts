@@ -8,11 +8,17 @@
  *
  * @module
  */
-import { assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "jsr:@std/assert@1.0.19";
 import pg from "npm:pg@8.23.1";
 import {
   checkSchemaName,
   PgStore,
+  redact,
   type ResourceRow,
   type ScanWrite,
 } from "./_lib/store.ts";
@@ -61,8 +67,8 @@ async function withSchema(
     q: (sql: string) => Promise<unknown[]>,
     schema: string,
   ) => Promise<void>,
+  schema = `inv_test_${crypto.randomUUID().slice(0, 8)}`,
 ) {
-  const schema = `inv_test_${crypto.randomUUID().slice(0, 8)}`;
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
   const store = new PgStore(url!, schema);
@@ -70,7 +76,7 @@ async function withSchema(
     await fn(store, async (sql) => (await admin.query(sql)).rows, schema);
   } finally {
     await store.close();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     await admin.end();
   }
 }
@@ -83,19 +89,28 @@ Deno.test({
   fn: () =>
     withSchema(async (store, q, schema) => {
       const first = await store.write(
-        scan([row("vpc-1"), row("vpc-2")], [{ region: "us-east-1" }]),
+        scan([row("vpc-1"), row("vpc-2")], [{
+          region: "us-east-1",
+          source: "cloud-control",
+        }]),
       );
       assertEquals(first, { inserted: 2, updated: 0, removed: 0 });
 
       // vpc-2 is gone from a fully covered region.
       const second = await store.write(
-        scan([row("vpc-1", { name: "main" })], [{ region: "us-east-1" }]),
+        scan([row("vpc-1", { name: "main" })], [{
+          region: "us-east-1",
+          source: "cloud-control",
+        }]),
       );
       assertEquals(second, { inserted: 0, updated: 1, removed: 1 });
 
       // Seen again: removed_at is cleared and first_seen_at is kept.
       const third = await store.write(
-        scan([row("vpc-1"), row("vpc-2")], [{ region: "us-east-1" }]),
+        scan([row("vpc-1"), row("vpc-2")], [{
+          region: "us-east-1",
+          source: "cloud-control",
+        }]),
       );
       assertEquals(third, { inserted: 0, updated: 2, removed: 0 });
 
@@ -127,11 +142,18 @@ Deno.test({
           cfnType: "AWS::Lambda::Function",
         }),
         row("vpc-west", { region: "us-west-2" }),
-      ], [{ region: "us-east-1" }, { region: "us-west-2" }]));
+      ], [
+        { region: "us-east-1", source: "cloud-control" },
+        { region: "us-west-2", source: "cloud-control" },
+      ]));
 
       // Only VPCs read in us-east-1; us-west-2 not read at all.
       const r = await store.write(
-        scan([], [{ region: "us-east-1", types: ["AWS::EC2::VPC"] }]),
+        scan([], [{
+          region: "us-east-1",
+          source: "cloud-control",
+          types: ["AWS::EC2::VPC"],
+        }]),
       );
       assertEquals(r.removed, 1); // vpc-1 only
     }),
@@ -142,8 +164,16 @@ Deno.test({
   ...opts,
   fn: () =>
     withSchema(async (store, q, schema) => {
-      await store.write(scan([row("vpc-1")], [{ region: "us-east-1" }]));
-      const bad = scan([row("vpc-2")], [{ region: "us-east-1" }]);
+      await store.write(
+        scan([row("vpc-1")], [{
+          region: "us-east-1",
+          source: "cloud-control",
+        }]),
+      );
+      const bad = scan([row("vpc-2")], [{
+        region: "us-east-1",
+        source: "cloud-control",
+      }]);
       bad.scanId = "not-a-uuid";
       await assertRejects(() => store.write(bad));
       const rows = await q(
@@ -154,10 +184,108 @@ Deno.test({
       ]);
       // The store still works after the rollback.
       const ok = await store.write(
-        scan([row("vpc-1")], [{ region: "us-east-1" }]),
+        scan([row("vpc-1")], [{
+          region: "us-east-1",
+          source: "cloud-control",
+        }]),
       );
       assertEquals(ok.updated, 1);
     }),
+});
+
+Deno.test({
+  name: "store: a scope only touches rows from its own source",
+  ...opts,
+  fn: () =>
+    withSchema(async (store) => {
+      await store.write(scan([
+        row("lambda-perm"), // from an earlier Cloud Control sweep
+        row("arn:aws:ec2:us-east-1:111122223333:instance/i-1", {
+          source: "resource-explorer",
+        }),
+      ], []));
+      // Now Resource Explorer covers the region, and sees nothing new.
+      const r = await store.write(
+        scan([], [{ region: "us-east-1", source: "resource-explorer" }]),
+      );
+      assertEquals(r.removed, 1); // the instance, not the swept row
+    }),
+});
+
+Deno.test({
+  name: "store: NUL characters are dropped, not fatal",
+  ...opts,
+  fn: () =>
+    withSchema(async (store, q, schema) => {
+      await store.write(scan([
+        row("vpc-1", { tags: { note: "a\u0000b", path: "c:\\u0000" } }),
+      ], []));
+      const [r] = await q(`SELECT tags FROM ${schema}.resources`) as {
+        tags: Record<string, string>;
+      }[];
+      // A real NUL goes; a literal backslash-u0000 is text and stays.
+      assertEquals(r.tags, { note: "ab", path: "c:\\u0000" });
+    }),
+});
+
+Deno.test({
+  name: "store: a reserved word works as the schema name",
+  ...opts,
+  fn: () =>
+    withSchema(async (store) => {
+      const r = await store.write(scan([row("vpc-1")], []));
+      assertEquals(r.inserted, 1);
+    }, "user"),
+});
+
+Deno.test({
+  name: "store: a reader of current_resources doesn't block a later scan",
+  ...opts,
+  fn: () =>
+    withSchema(async (store, _q, schema) => {
+      await store.write(scan([row("vpc-1")], []));
+      const reader = new pg.Client({ connectionString: url });
+      await reader.connect();
+      try {
+        await reader.query("BEGIN");
+        await reader.query(`SELECT * FROM ${schema}.current_resources`);
+        const write = store.write(scan([row("vpc-1")], []));
+        const timeout = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("write blocked by reader")), 3000)
+        );
+        await Promise.race([write, timeout]);
+      } finally {
+        await reader.query("ROLLBACK");
+        await reader.end();
+      }
+    }),
+});
+
+Deno.test("a bad database URL fails at once without showing the password", () => {
+  for (
+    const bad of [
+      "postgres://inv:S3cret@localhost:5x432/db",
+      "postgres://inv:S3cret%@localhost/db",
+      "mysql://inv:S3cret@localhost/db",
+    ]
+  ) {
+    let message = "";
+    try {
+      new PgStore(bad, "aws_inventory");
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    assertStringIncludes(message, "databaseUrl", bad);
+    assert(!message.includes("S3cret"), message);
+  }
+});
+
+Deno.test("redact takes the URL and its password out of error text", () => {
+  const url = "postgres://inv:p%40ss@db.example/inv";
+  assertEquals(
+    redact(`failed for ${url}: password p@ss or p%40ss rejected`, url),
+    "failed for ***: password *** or *** rejected",
+  );
 });
 
 Deno.test("checkSchemaName accepts identifiers and rejects anything else", () => {

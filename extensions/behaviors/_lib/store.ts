@@ -36,12 +36,15 @@ export interface ResourceRow {
 }
 
 /**
- * A part of the account a scan read completely. Rows in it that the scan did
- * not see are marked removed. `types` narrows the scope to those
- * CloudFormation types; without it the whole region is covered.
+ * A part of the account a scan read completely. Rows in it from `source` that
+ * the scan did not see are marked removed. `types` narrows the scope to those
+ * CloudFormation types; without it every row from `source` in the region is
+ * covered. Rows from the other source are never touched, since the two read
+ * different sets of types.
  */
 export interface CoveredScope {
   region: string;
+  source: ResourceRow["source"];
   types?: string[];
 }
 
@@ -78,6 +81,7 @@ const SCHEMA_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
 /** Rows per INSERT statement. */
 const BATCH = 1000;
 
+/** Every statement that sets up the schema; `s` is already quoted. */
 function ddl(s: string): string[] {
   return [
     `CREATE SCHEMA IF NOT EXISTS ${s}`,
@@ -127,7 +131,10 @@ function ddl(s: string): string[] {
   ];
 }
 
-/** Validate a schema name; it is interpolated into SQL, so it must be plain. */
+/**
+ * Validate a schema name; it is interpolated into SQL (quoted, so reserved
+ * words such as `user` work), so it must be plain.
+ */
 export function checkSchemaName(name: string): string {
   if (!SCHEMA_NAME.test(name)) {
     throw new Error(
@@ -139,31 +146,120 @@ export function checkSchemaName(name: string): string {
   return name;
 }
 
+/**
+ * `text` with the database URL and its password taken out, for error messages.
+ */
+export function redact(text: string, databaseUrl: string): string {
+  const secrets = new Set([databaseUrl]);
+  try {
+    const password = new URL(databaseUrl).password;
+    if (password) {
+      secrets.add(password);
+      try {
+        secrets.add(decodeURIComponent(password));
+      } catch {
+        // Not percent-encoded validly; the raw form is already covered.
+      }
+    }
+  } catch {
+    // Not a URL: the whole string is covered.
+  }
+  let out = text;
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
+    if (secret) out = out.split(secret).join("***");
+  }
+  return out;
+}
+
+/**
+ * Check the database URL before a scan spends an hour reading AWS. The error
+ * never repeats the URL, which holds the password.
+ */
+export function checkDatabaseUrl(databaseUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(databaseUrl);
+  } catch {
+    throw new Error(
+      "databaseUrl is not a valid URL: check the port, and that special characters in the user name or password are percent-encoded",
+    );
+  }
+  try {
+    decodeURIComponent(url.username);
+    decodeURIComponent(url.password);
+  } catch {
+    throw new Error(
+      "databaseUrl has a user name or password that isn't validly percent-encoded (a bare % must be written %25)",
+    );
+  }
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new Error(
+      `databaseUrl must start with postgres:// or postgresql://, not ${url.protocol}//`,
+    );
+  }
+}
+
+/**
+ * JSON for Postgres: jsonb refuses the NUL character, which an occasional
+ * tag or property holds, so it is dropped rather than failing the whole write.
+ */
+function pgJson(value: unknown): string {
+  return JSON.stringify(value).replace(/(?<!\\)((?:\\\\)*)\\u0000/g, "$1");
+}
+
 /** The Postgres store. Connects lazily on the first write. */
 export class PgStore implements InventoryStore {
   #client: pg.Client;
   #schema: string;
+  #databaseUrl: string;
   #connected = false;
 
   constructor(databaseUrl: string, schema: string) {
     this.#schema = checkSchemaName(schema);
-    this.#client = new pg.Client({ connectionString: databaseUrl });
+    this.#databaseUrl = databaseUrl;
+    checkDatabaseUrl(databaseUrl);
+    try {
+      this.#client = new pg.Client({ connectionString: databaseUrl });
+    } catch (e) {
+      throw new Error(
+        `databaseUrl could not be used: ${
+          redact(e instanceof Error ? e.message : String(e), databaseUrl)
+        }`,
+      );
+    }
   }
 
   async write(scan: ScanWrite): Promise<WriteResult> {
+    try {
+      return await this.#write(scan);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      throw new Error(redact(message, this.#databaseUrl));
+    }
+  }
+
+  async #write(scan: ScanWrite): Promise<WriteResult> {
     const c = this.#client;
-    const s = this.#schema;
+    const s = `"${this.#schema}"`;
     if (!this.#connected) {
       await c.connect();
       this.#connected = true;
     }
     await c.query("BEGIN");
     try {
-      // Serialise schema creation between concurrent scans (one per account).
+      // Serialise schema creation and writes between concurrent scans.
       await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
-        `aws-resource-inventory:${s}`,
+        `aws-resource-inventory:${this.#schema}`,
       ]);
-      for (const stmt of ddl(s)) await c.query(stmt);
+      // Only when missing: CREATE OR REPLACE VIEW would lock the view against
+      // readers for the whole write.
+      const ready = await c.query(
+        "SELECT to_regclass($1) IS NOT NULL AS ready",
+        [`${s}.current_resources`],
+      );
+      if (!ready.rows[0]?.ready) {
+        for (const stmt of ddl(s)) await c.query(stmt);
+      }
 
       let inserted = 0;
       let updated = 0;
@@ -208,7 +304,7 @@ export class PgStore implements InventoryStore {
              last_seen_at = EXCLUDED.last_seen_at,
              last_scan_id = EXCLUDED.last_scan_id, removed_at = NULL
            RETURNING (xmax = 0) AS inserted`,
-          [JSON.stringify(batch), scan.finishedAt, scan.scanId],
+          [pgJson(batch), scan.finishedAt, scan.scanId],
         );
         for (const row of res.rows) {
           if (row.inserted) inserted++;
@@ -217,27 +313,19 @@ export class PgStore implements InventoryStore {
       }
 
       let removed = 0;
-      const whole = scan.covered.filter((c) => !c.types).map((c) => c.region);
-      if (whole.length > 0) {
-        const res = await c.query(
-          `UPDATE ${s}.resources SET removed_at = $3
-           WHERE account_id = $1 AND region = ANY($2::text[])
-             AND last_scan_id <> $4 AND removed_at IS NULL`,
-          [scan.accountId, whole, scan.finishedAt, scan.scanId],
-        );
-        removed += res.rowCount ?? 0;
-      }
-      for (const scope of scan.covered.filter((c) => c.types?.length)) {
+      for (const scope of scan.covered) {
+        if (scope.types && !scope.types.length) continue;
         const res = await c.query(
           `UPDATE ${s}.resources SET removed_at = $4
-           WHERE account_id = $1 AND region = $2
-             AND cfn_type = ANY($3::text[])
-             AND last_scan_id <> $5 AND removed_at IS NULL`,
+           WHERE account_id = $1 AND region = $2 AND source = $3
+             AND ($5::text[] IS NULL OR cfn_type = ANY($5::text[]))
+             AND last_scan_id <> $6 AND removed_at IS NULL`,
           [
             scan.accountId,
             scope.region,
-            scope.types,
+            scope.source,
             scan.finishedAt,
+            scope.types ?? null,
             scan.scanId,
           ],
         );
@@ -260,8 +348,8 @@ export class PgStore implements InventoryStore {
           inserted,
           updated,
           removed,
-          JSON.stringify(scan.regions),
-          JSON.stringify(scan.errors),
+          pgJson(scan.regions),
+          pgJson(scan.errors),
         ],
       );
       await c.query("COMMIT");

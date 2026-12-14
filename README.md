@@ -5,9 +5,9 @@ account, in every enabled region, into Postgres.
 
 - **Regions are discovered**, not listed: `DescribeRegions` finds every enabled
   region, so a region someone forgot about is still read.
-- **Resource Explorer first.** A region covered by a Resource Explorer index
-  with an unfiltered default view (local, or an aggregator covering it) is read
-  in one fast listing.
+- **Resource Explorer first.** A region with an active Resource Explorer index
+  and an unfiltered default view scoped to this account (local, or an aggregator
+  the region replicates to) is read in one fast listing.
 - **Cloud Control sweep everywhere else.** Every resource type CloudFormation
   knows (about 1,600) is listed with Cloud Control `ListResources`. Types that
   can't be listed on their own, because they need a parent (routes need a route
@@ -15,8 +15,9 @@ account, in every enabled region, into Postgres.
 - **Account-wide types once.** IAM, CloudFront, Route 53, S3 buckets and the
   like return the same resources in every region, so they are swept once, in the
   region that serves them, and stored with region `global`.
-- **Postgres is the record.** Rows are upserted; a resource that has gone from a
-  scope the scan read completely gets `removed_at`. Every scan is logged.
+- **Postgres is the record.** Rows are upserted; a resource that is no longer
+  there, in a part of the account the scan actually read, gets `removed_at`.
+  Every successful scan is logged.
 
 Read-only against AWS. Exports to other formats are meant to read from Postgres.
 
@@ -67,7 +68,7 @@ One definition per account; a workflow can `forEach` over them.
 | `typeConcurrency`    | 8       | Cloud Control listings in flight per region.                                                                      |
 | `callTimeoutSeconds` | 120     | Limit for one listing (one type in one region, or one view, all pages) and each account-level call.               |
 | `onlyRegions`        | all     | Read only these regions (testing, a quick look). The scan is then never marked complete.                          |
-| `onlyTypes`          | all     | Sweep only types starting with these prefixes, e.g. `AWS::EC2::`. Removal marking is limited to those types.      |
+| `onlyTypes`          | all     | Read only types starting with these prefixes, e.g. `AWS::EC2::`. Every region is then swept with Cloud Control.   |
 | `includeGlobal`      | `true`  | Read account-wide types into region `global`.                                                                     |
 | `includeAwsManaged`  | `false` | Keep resources AWS owns or provides in every account (see below).                                                 |
 | `refreshCatalog`     | `false` | Rebuild the cached type catalog now.                                                                              |
@@ -80,20 +81,21 @@ failed scan changes nothing.
 
 `<schema>.resources`: one row per resource ever seen.
 
-| Column                                 | Meaning                                                                                                        |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `resource_key`                         | Primary key: the ARN when known, otherwise `cloudcontrol:<account>:<region>:<type>:<identifier>`.              |
-| `account_id`, `label`, `region`        | `region` is `global` for account-wide types.                                                                   |
-| `source`                               | `resource-explorer` or `cloud-control`.                                                                        |
-| `service`, `resource_type`, `cfn_type` | Resource Explorer types look like `ec2:instance`; Cloud Control types like `AWS::EC2::Instance` (`cfn_type`).  |
-| `arn`, `identifier`, `name`            | `name` is the `Name` tag.                                                                                      |
-| `tags`, `properties`                   | JSONB. Resource Explorer gives tags; Cloud Control's list gives the identifying properties.                    |
-| `first_seen_at`, `last_seen_at`        | When the resource was first and last seen.                                                                     |
-| `last_scan_id`, `removed_at`           | `removed_at` is set when a scan read the resource's scope completely and didn't see it; cleared if seen again. |
+| Column                                 | Meaning                                                                                                                                |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `resource_key`                         | Primary key: the ARN (prefixed `<account>\|` when another account or AWS owns it), else `cloudcontrol:<account>:<region>:<type>:<id>`. |
+| `account_id`, `label`, `region`        | `region` is `global` for account-wide types.                                                                                           |
+| `source`                               | `resource-explorer` or `cloud-control`.                                                                                                |
+| `service`, `resource_type`, `cfn_type` | Resource Explorer types look like `ec2:instance`; Cloud Control types like `AWS::EC2::Instance` (`cfn_type`).                          |
+| `arn`, `identifier`, `name`            | `name` is the `Name` tag.                                                                                                              |
+| `tags`, `properties`                   | JSONB. Resource Explorer gives tags; Cloud Control's list gives the identifying properties.                                            |
+| `first_seen_at`, `last_seen_at`        | When the resource was first and last seen.                                                                                             |
+| `last_scan_id`, `removed_at`           | `removed_at` is set when a scan read the resource's type and region and didn't see it; cleared if seen again.                          |
 
 `<schema>.current_resources` is a view of the rows that are not removed.
-`<schema>.scans` records every scan: counts, completeness, and per-region
-source, coverage and errors.
+`<schema>.scans` records every scan that wrote to the database: counts,
+completeness, and per-region source, coverage and errors. A scan that fails
+writes nothing there; its error is in the swamp run.
 
 ```sql
 SELECT label, region, resource_type, count(*)
@@ -105,15 +107,25 @@ GROUP BY 1, 2, 3 ORDER BY 4 DESC;
 
 Only where the scan knows it saw everything:
 
-- a region read completely (by Resource Explorer, or a sweep in which every type
-  listed without error): any row in that region not seen;
-- a sweep with some failing types: rows of the types that listed fine;
-- a region that has been disabled: every row in it.
+- a region read by Resource Explorer: its Resource Explorer rows not seen. A
+  listing that returns nothing for a region marks nothing, since an enabled
+  region always holds something (its default VPC);
+- a region (or `global`) swept by Cloud Control: rows of each type that listed
+  without error, or whose service the error says was never set up there.
 
-Skipped regions, regions outside `onlyRegions`, and failing types are left
-alone. When a region moves from one source to the other (for example Resource
-Explorer is turned on there), the other source's rows are marked removed and the
-region's resources reappear under the new source's keys and type names.
+Everything else is left alone: skipped and disabled regions, regions outside
+`onlyRegions`, and types that failed, were denied, need a parent, or couldn't be
+reached. Losing a permission therefore never makes resources look deleted.
+
+Each source only marks its own rows, since the two read different sets of types.
+When a region moves from one source to the other (Resource Explorer turned on,
+say), the old source's rows stay as they were last seen; their `last_seen_at`
+stops moving, and you can mark them removed yourself:
+
+```sql
+UPDATE aws_inventory.resources SET removed_at = now()
+WHERE region = 'us-east-1' AND source = 'cloud-control' AND removed_at IS NULL;
+```
 
 ## Output in swamp
 
@@ -143,32 +155,42 @@ region's resources reappear under the new source's keys and type names.
   resources and are kept. A few AWS-provided items with nothing to tell them
   apart (CloudFront managed policies, partners' public SSM documents) still
   appear.
-- **S3 buckets** come from the account-wide sweep, so their region is `global`
-  when swept by Cloud Control.
+- **S3 buckets** come only from the account-wide sweep, so their region is
+  always `global` (and they aren't read when `includeGlobal` is false).
 - **How failed listings are treated.** The sweep sorts them:
   - _needs a parent_ (`... is required`, `Value null at ...`): learned and
     skipped from then on;
   - _service never set up here_ (`not subscribed`, `complete ... setup`):
     nothing to list, so the type counts as read and empty;
+  - _probably absent_ (the handler couldn't reach the service's endpoint, or
+    something `isn't enabled`): not an error, but stored rows of the type are
+    left as they are, since a network blip looks the same;
   - _permission denied_: reported in `deniedTypes` and not counted as an error.
     When the credentials' own policy lacks the permission, the type is skipped
     on later runs until the catalog is rebuilt; an SCP denial may be regional,
     so it is retried everywhere. Resources of denied types are not inventoried:
     grant the permission to include them;
   - anything else (throttling that outlasts the retries and one more unhurried
-    try at the end of the region, handler failures, timeouts) is an error and
-    leaves the region incomplete.
+    try at the end of the region, handler failures, server errors, timeouts) is
+    an error and leaves the region incomplete.
 - **Completeness.** A region is complete when every type the credentials may
-  list was read. A region where nothing at all could be listed is never
-  complete, and a scan in which nothing could be listed anywhere fails, so bad
-  permissions can't make the inventory look empty.
+  list was read without error; denied types are reported, not counted. A region
+  where nothing at all could be listed is never complete, and a scan in which
+  nothing could be listed anywhere fails, so bad permissions can't make the
+  inventory look empty.
+- **Database URL.** It is checked before the scan starts, and errors never
+  repeat it or its password. Percent-encode special characters in the password.
+- **Overlapping scans.** Writes to one schema are serialised, but two scans of
+  the same account running at once can still leave `last_seen_at` from the one
+  that started earlier. Run one scan per account at a time.
 
 ## Permissions
 
 Read-only. AWS's `ReadOnlyAccess` managed policy covers it: STS
 `GetCallerIdentity`, EC2 `DescribeRegions`, Resource Explorer `ListIndexes`,
-`GetDefaultView`, `GetView` and `ListResources`, CloudFormation `ListTypes`,
-Cloud Control `ListResources`, and each type's own list permissions.
+`GetIndex`, `GetDefaultView`, `GetView` and `ListResources`, CloudFormation
+`ListTypes`, Cloud Control `ListResources`, and each type's own list
+permissions.
 
 ## Development
 

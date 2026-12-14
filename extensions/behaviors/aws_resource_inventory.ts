@@ -10,13 +10,13 @@
  * skipped on later runs. Account-wide types (IAM, CloudFront, Route 53, S3
  * buckets, ...) are swept once and stored with region `global`.
  *
- * Rows are upserted into `<schema>.resources`; resources no longer seen in a
- * scope the scan read completely get `removed_at`. Each scan is recorded in
+ * Rows are upserted into `<schema>.resources`; resources no longer seen, of a
+ * type and region the scan actually read, get `removed_at`. Each scan is recorded in
  * `<schema>.scans`. Regions come from DescribeRegions, so nobody has to keep
  * a list.
  *
  * Read-only against AWS: sts:GetCallerIdentity, ec2:DescribeRegions,
- * resource-explorer-2 ListIndexes/GetDefaultView/GetView/ListResources,
+ * resource-explorer-2 ListIndexes/GetIndex/GetDefaultView/GetView/ListResources,
  * cloudformation:ListTypes, cloudformation:ListResources (Cloud Control) and
  * the per-service list permissions each type's list handler needs.
  *
@@ -31,6 +31,7 @@ import {
   describeRegions,
   errorText,
   type Index,
+  indexState,
   listIndexes,
   listResourceTypes,
   listType,
@@ -46,6 +47,7 @@ import {
   type CoveredScope,
   type InventoryStore,
   PgStore,
+  redact,
   type ResourceRow,
 } from "./_lib/store.ts";
 
@@ -103,7 +105,7 @@ const ScanArgsSchema = z.object({
     "Read only these regions (for testing or a quick look). Global types are still read unless includeGlobal is false.",
   ),
   onlyTypes: z.array(z.string()).optional().describe(
-    "Sweep only CloudFormation types starting with one of these prefixes, e.g. AWS::EC2::. Resource Explorer regions are unaffected.",
+    "Read only CloudFormation types starting with one of these prefixes, e.g. AWS::EC2::. Every region is then swept with Cloud Control, since Resource Explorer can't be narrowed to the same types.",
   ),
   includeAwsManaged: z.boolean().default(false).describe(
     "Keep resources AWS owns or provides in every account (managed IAM policies, AWS-managed prefix lists, default parameter groups, public CloudFormation types, ...). Resource Explorer never returns them.",
@@ -127,7 +129,7 @@ const RegionResultSchema = z.object({
   ),
   source: z.enum(["resource-explorer", "cloud-control"]),
   complete: z.boolean().describe(
-    "Every resource in the region was read; rows not seen are marked removed.",
+    "Everything the scan may read here was read without error. Denied and unlistable types are not read; see typesDenied.",
   ),
   resources: z.number(),
   typesListed: z.number().nullable().describe(
@@ -260,19 +262,54 @@ function tagsFrom(value: unknown): Record<string, string> | null {
   return tags;
 }
 
-/** A row from a Resource Explorer resource. */
+/**
+ * The key for a resource with this ARN. A resource another account (or AWS)
+ * owns can turn up in several accounts' scans, so its key names this account
+ * too; otherwise the scans would take the row from each other.
+ */
+function keyFor(arn: string, accountId: string): string {
+  const owner = arn.split(":")[4];
+  return owner && owner !== accountId ? `${accountId}|${arn}` : arn;
+}
+
+/**
+ * A Cloud Control resource's own ARN: its identifier when that is one, or a
+ * property named `Arn` or after the type (`FunctionArn` for a Lambda
+ * function). Other ARN properties (`RoleArn`, `KmsKeyArn`) name other
+ * resources.
+ */
+function ownArn(
+  type: string,
+  identifier: string,
+  properties: Record<string, unknown>,
+): string | null {
+  if (identifier.startsWith("arn:")) return identifier;
+  const own = `${type.split("::").pop()?.toLowerCase()}arn`;
+  for (const [k, v] of Object.entries(properties)) {
+    if (typeof v !== "string" || !v.startsWith("arn:")) continue;
+    const key = k.toLowerCase();
+    if (key === "arn" || key === own) return v;
+  }
+  return null;
+}
+
+/**
+ * A row from a Resource Explorer resource, or null when it has no ARN or
+ * belongs to another account (an organization-wide view lists those).
+ */
 export function rowFromExplorer(
   r: Resource,
   accountId: string,
   label: string | null,
 ): ResourceRow | null {
   if (!r.Arn || !r.Region) return null;
+  if (r.OwningAccountId && r.OwningAccountId !== accountId) return null;
   const tags = tagsFrom(
     (r.Properties ?? []).find((p) => p.Name === "tags")?.Data,
   );
   return {
-    resourceKey: r.Arn,
-    accountId: r.OwningAccountId ?? accountId,
+    resourceKey: keyFor(r.Arn, accountId),
+    accountId,
     label,
     region: r.Region,
     source: "resource-explorer",
@@ -397,14 +434,12 @@ export function rowFromCloudControl(
   accountId: string,
   label: string | null,
 ): ResourceRow {
-  const arnProp = Object.entries(properties).find(([k, v]) =>
-    /arn$/i.test(k) && typeof v === "string" && v.startsWith("arn:")
-  )?.[1] as string | undefined;
-  const arn = arnProp ?? (identifier.startsWith("arn:") ? identifier : null);
+  const arn = ownArn(type, identifier, properties);
   const tags = tagsFrom(properties.Tags);
   return {
-    resourceKey: arn ??
-      `cloudcontrol:${accountId}:${region}:${type}:${identifier}`,
+    resourceKey: arn
+      ? keyFor(arn, accountId)
+      : `cloudcontrol:${accountId}:${region}:${type}:${identifier}`,
     accountId,
     label,
     region,
@@ -482,6 +517,12 @@ export const behavior = {
         const schema = checkSchemaName(g.databaseSchema ?? "aws_inventory");
         const credentials = credentialsFrom(g);
         const clients = args._clients ?? sdkClients(credentials);
+        // Built now so a bad URL fails before the scan, not an hour into it.
+        const store = args._store ?? new PgStore(g.databaseUrl, schema);
+        const includeGlobal = args.includeGlobal ?? true;
+        const typeFilter = args.onlyTypes?.length ? args.onlyTypes : null;
+        const filtered = (t: string) =>
+          !typeFilter || typeFilter.some((p) => t.startsWith(p));
 
         const bounded = () => {
           const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
@@ -580,7 +621,9 @@ export const behavior = {
           { viewArn: string; via: string }
         >();
         const fallback = new Map<string, string>();
-        if (mode === "auto") {
+        // Resource Explorer can't be narrowed to onlyTypes, so those runs sweep.
+        const useExplorer = mode === "auto" && !typeFilter;
+        if (useExplorer) {
           let indexes: Index[] = [];
           try {
             indexes = await using(
@@ -602,13 +645,23 @@ export const behavior = {
           )?.Region;
           if (aggregator) {
             try {
-              const view = await using(
+              const { index, view } = await using(
                 clients.resourceExplorer(aggregator),
-                (c) => call((s) => defaultView(c, s)),
+                async (c) => ({
+                  index: await call((s) => indexState(c, s)),
+                  view: await call((s) => defaultView(c, accountId, s)),
+                }),
               );
-              if (view.usable) {
+              if (index.state !== "ACTIVE") {
+                log?.warning(
+                  "Aggregator index in {region} not used: it is {state}",
+                  { region: aggregator, state: index.state },
+                );
+              } else if (view.usable) {
+                // Only regions whose local index already replicates to it.
+                const holds = new Set([aggregator, ...index.replicatingFrom]);
                 for (const r of targets) {
-                  if (indexed.has(r)) {
+                  if (indexed.has(r) && holds.has(r)) {
                     explorerPlan.set(r, {
                       viewArn: view.viewArn,
                       via: aggregator,
@@ -634,13 +687,23 @@ export const behavior = {
           );
           await mapPool(locals, args.concurrency ?? 4, async (r) => {
             try {
-              const view = await using(
+              const check = await using(
                 clients.resourceExplorer(r),
-                (c) => call((s) => defaultView(c, s)),
+                async (c) => {
+                  const index = await call((s) => indexState(c, s));
+                  // An index still building can return a partial listing.
+                  if (index.state !== "ACTIVE") {
+                    return {
+                      usable: false as const,
+                      reason: `index is ${index.state}`,
+                    };
+                  }
+                  return await call((s) => defaultView(c, accountId, s));
+                },
               );
-              if (view.usable) {
-                explorerPlan.set(r, { viewArn: view.viewArn, via: r });
-              } else fallback.set(r, `Resource Explorer: ${view.reason}`);
+              if (check.usable) {
+                explorerPlan.set(r, { viewArn: check.viewArn, via: r });
+              } else fallback.set(r, `Resource Explorer: ${check.reason}`);
             } catch (e) {
               if (signal?.aborted) throw e;
               fallback.set(r, `Resource Explorer: ${errorText(e)}`);
@@ -668,7 +731,7 @@ export const behavior = {
           v.regions.push(region);
           byView.set(p.viewArn, v);
         }
-        const sweepRegions = mode === "auto"
+        const sweepRegions = useExplorer
           ? targets.filter((r) => !explorerPlan.has(r))
           : [...targets];
         await mapPool(
@@ -684,21 +747,31 @@ export const behavior = {
               const wanted = new Set(regions);
               const counts = new Map<string, number>();
               for (const r of resources) {
-                // Account-wide resources come from the global sweep instead,
-                // so every account's global rows come from one place.
                 if (!r.Region || !wanted.has(r.Region)) continue;
+                // Account-wide types (S3 buckets have a region here) come
+                // from the global sweep instead, so they are stored once.
+                if (
+                  (r.CfnResourceType && globalRegionOf(r.CfnResourceType)) ||
+                  r.ResourceType === "s3:bucket"
+                ) continue;
                 const row = rowFromExplorer(r, accountId, label);
                 if (!row) continue;
                 add(row);
                 counts.set(r.Region, (counts.get(r.Region) ?? 0) + 1);
               }
               for (const region of regions) {
-                covered.push({ region });
+                // An enabled region always has something (its default VPC);
+                // nothing at all means the index isn't telling the whole
+                // story, so nothing stored there is marked removed.
+                const found = counts.get(region) ?? 0;
+                if (found > 0) {
+                  covered.push({ region, source: "resource-explorer" });
+                }
                 results.push({
                   region,
                   source: "resource-explorer",
-                  complete: true,
-                  resources: counts.get(region) ?? 0,
+                  complete: found > 0,
+                  resources: found,
                   typesListed: null,
                   typeErrors: 0,
                   typesDenied: 0,
@@ -743,7 +816,6 @@ export const behavior = {
             );
           }
         }
-        const includeGlobal = args.includeGlobal ?? true;
         if (!catalog && (sweepRegions.length > 0 || includeGlobal)) {
           try {
             const types = await using(
@@ -774,9 +846,6 @@ export const behavior = {
         const denied = new Map(Object.entries(catalog?.denied ?? {}));
         for (const [t, r] of denied) deniedTypes.set(t, r);
         const includeAwsManaged = args.includeAwsManaged ?? false;
-        const typeFilter = args.onlyTypes?.length ? args.onlyTypes : null;
-        const filtered = (t: string) =>
-          !typeFilter || typeFilter.some((p) => t.startsWith(p));
 
         /**
          * Sweep `types` in `region` (`rowRegion` is what rows are stored
@@ -835,7 +904,7 @@ export const behavior = {
                   }
                   break;
                 case "absent":
-                  done.push(type);
+                  if (outcome.confirmed) done.push(type);
                   break;
                 case "unlistable":
                   unlistable.set(type, outcome.reason);
@@ -871,9 +940,14 @@ export const behavior = {
           // Listing nothing at all (every type denied, say) proves nothing
           // about what exists, so it never counts as complete.
           const complete = typeErrors === 0 && wholeScope && listed > 0;
-          if (complete) covered.push({ region: rowRegion });
-          else if (done.length) {
-            covered.push({ region: rowRegion, types: done });
+          // Removal is always type by type: only types actually read (or
+          // confirmed absent) count, never denied, unlistable or failed ones.
+          if (done.length) {
+            covered.push({
+              region: rowRegion,
+              source: "cloud-control",
+              types: done,
+            });
           }
           const result: RegionResult = {
             region: rowRegion,
@@ -913,7 +987,9 @@ export const behavior = {
             regionalTypes,
             !typeFilter,
             fallback.get(region) ??
-              (mode === "auto" ? null : "mode cloud-control"),
+              (mode === "auto"
+                ? (typeFilter ? "onlyTypes set" : null)
+                : "mode cloud-control"),
           ));
 
         // ---- Account-wide types, once each, in the region that serves them.
@@ -948,21 +1024,15 @@ export const behavior = {
           if (parts.length) {
             const errors = parts.flatMap((p) => p.errors).slice(0, MAX_ERRORS);
             const typeErrors = parts.reduce((n, p) => n + p.typeErrors, 0);
+            const listed = parts.reduce((n, p) => n + (p.typesListed ?? 0), 0);
             globalComplete = typeErrors === 0 && !typeFilter &&
-              unreachable.length === 0;
-            if (globalComplete) {
-              // Every account-wide type was read: the whole scope is known.
-              for (let i = covered.length - 1; i >= 0; i--) {
-                if (covered[i].region === "global") covered.splice(i, 1);
-              }
-              covered.push({ region: "global" });
-            }
+              unreachable.length === 0 && listed > 0;
             results.push({
               region: "global",
               source: "cloud-control",
               complete: globalComplete,
               resources: parts.reduce((n, p) => n + p.resources, 0),
-              typesListed: parts.reduce((n, p) => n + (p.typesListed ?? 0), 0),
+              typesListed: listed,
               typeErrors,
               typesDenied: parts.reduce((n, p) => n + p.typesDenied, 0),
               awsManagedSkipped: parts.reduce(
@@ -976,16 +1046,16 @@ export const behavior = {
           }
         }
 
-        // A disabled region has nothing in it any more.
-        for (const r of disabledRegions) {
-          if (!only || only.has(r)) covered.push({ region: r });
-        }
+        // Disabled regions aren't read, and AWS can keep resources in one, so
+        // their rows are left as they are.
 
         // Nothing read at all means something is wrong, not an empty account.
         const regionResults = results.filter((r) => r.region !== "global");
         const nothingRead = results.length > 0 &&
           results.every((r) =>
-            r.source === "cloud-control" && r.typesListed === 0
+            r.source === "cloud-control"
+              ? r.typesListed === 0
+              : r.resources === 0
           );
         if (nothingRead) {
           const first = results.flatMap((r) => r.errors)[0]?.error ??
@@ -1015,7 +1085,6 @@ export const behavior = {
           globalComplete && !only;
         const finishedAt = new Date().toISOString();
         results.sort((a, b) => a.region.localeCompare(b.region));
-        const store = args._store ?? new PgStore(g.databaseUrl, schema);
         let written;
         try {
           written = await store.write({
@@ -1035,7 +1104,7 @@ export const behavior = {
         } catch (e) {
           throw new Error(
             `Writing ${rows.size} resources to Postgres failed (nothing was changed): ${
-              errorText(e)
+              redact(errorText(e), g.databaseUrl)
             }`,
           );
         } finally {
