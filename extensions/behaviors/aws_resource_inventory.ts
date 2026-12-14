@@ -143,7 +143,9 @@ const RegionResultSchema = z.object({
     "AWS-owned resources left out (see includeAwsManaged).",
   ),
   errors: z.array(z.object({ type: z.string().nullable(), error: z.string() }))
-    .describe("Up to 10 errors, for diagnosis."),
+    .describe(
+      "Up to 20 errors, for diagnosis; typeErrors has the full count.",
+    ),
   fallbackReason: z.string().nullable().describe(
     "Why a region was swept with Cloud Control instead of Resource Explorer.",
   ),
