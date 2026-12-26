@@ -170,8 +170,8 @@ WHERE region = 'us-east-1' AND source = 'cloud-control' AND removed_at IS NULL;
 - `scan` (`summary`): scan ID, per-region source, completeness, counts, fallback
   reason and up to 20 errors; `deniedTypes`; inserted, updated and removed
   counts.
-- `catalog` (`type-catalog`): the cached type list, the types learned to be
-  unlistable, and the types the credentials' own policies deny.
+- `catalog` (`type-catalog`): the cached type list, the types each region can't
+  list, and the types the credentials' own policies deny.
 
 - `usage` (`usage`): from the `usage` method, see below.
 

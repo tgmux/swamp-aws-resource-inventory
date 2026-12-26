@@ -372,7 +372,9 @@ Deno.test("auto: Resource Explorer where indexed, Cloud Control elsewhere, globa
   const catalog = t.written("type-catalog")!;
   assertEquals(catalog.types, [...TYPES].sort());
   assertStringIncludes(
-    (catalog.unlistable as Record<string, string>)["AWS::EC2::Route"],
+    Object.values(catalog.unlistable as Record<string, Input>)[0][
+      "AWS::EC2::Route"
+    ] as string,
     "parent",
   );
   assertEquals(t.store.closed, 1);
@@ -388,7 +390,12 @@ Deno.test("a fresh cached catalog is reused, and unlistable types are not called
         builtAt: new Date().toISOString(),
         builtIn: "us-east-2",
         types: TYPES,
-        unlistable: { "AWS::EC2::Route": "list needs a parent resource" },
+        unlistable: Object.fromEntries(
+          ["us-east-1", "us-east-2", "us-west-2", "eu-west-1"].map((r) => [
+            r,
+            { "AWS::EC2::Route": "list needs a parent resource" },
+          ]),
+        ),
       },
     },
   });
@@ -1504,8 +1511,9 @@ Deno.test("known parent-needing types are never called", async () => {
   await t.run();
   assertEquals(fake.ccCallsFor("AWS::DataZone::PolicyGrant").length, 0);
   assert(
-    "AWS::DataZone::PolicyGrant" in
-      (t.written("type-catalog")!.unlistable as Record<string, string>),
+    Object.values(
+      t.written("type-catalog")!.unlistable as Record<string, Input>,
+    ).some((types) => "AWS::DataZone::PolicyGrant" in types),
   );
 });
 
@@ -2074,7 +2082,9 @@ Deno.test("one cluster's failure keeps the others' children, and covers none", a
     return {
       covered: t.scan().covered[0].types?.includes(ENTRY),
       errors: regionOf(t.written("summary")!, "us-east-2").typeErrors,
-      unlistable: (t.written("type-catalog")!.unlistable as Input)[ENTRY],
+      unlistable: Object.values(
+        t.written("type-catalog")!.unlistable as Record<string, Input>,
+      ).find((types) => ENTRY in types),
     };
   };
   // A cluster without access entries has none; that is an answer.
@@ -2215,4 +2225,64 @@ Deno.test("a service that creates a role when listed is read only when named", a
     const covered = t.scan().covered.flatMap((c) => c.types ?? []);
     assertEquals(covered.includes(workgroup), read, name);
   }
+});
+
+Deno.test("a type one region can't list is still listed in the others, now and on later runs", async () => {
+  const CERT = "AWS::CertificateManager::Certificate";
+  const VPC = "AWS::EC2::VPC";
+  const regions = ["us-east-1", "us-east-2"];
+  const make = () =>
+    account({
+      "ec2:us-east-2:DescribeRegions": () => ({
+        Regions: regions.map((RegionName) => ({
+          RegionName,
+          OptInStatus: "opt-in-not-required",
+        })),
+      }),
+      "cfn:us-east-2:ListTypes": (i) => ({
+        TypeSummaries:
+          (i.ProvisioningType === "FULLY_MUTABLE" ? [CERT, VPC] : []).map((
+            TypeName,
+          ) => ({ TypeName })),
+      }),
+      "cc:*:ListResources": () => ({
+        ResourceDescriptions: [described("x")],
+      }),
+      // Swept first, one region at a time.
+      "cc:us-east-1:ListResources": (i) => {
+        if (i.TypeName === CERT) {
+          throw awsError("UnsupportedActionException", "no list here");
+        }
+        return { ResourceDescriptions: [described("x")] };
+      },
+    });
+  const certCalls = (fake: FakeAws) =>
+    fake.ccCallsFor(CERT).map((c) => c.region);
+  const args = { mode: "cloud-control", concurrency: 1 } as const;
+
+  const first = make();
+  const t = setup(first, { args });
+  await t.run();
+  assertEquals(certCalls(first), regions);
+  const catalog = t.written("type-catalog")!;
+  assertEquals(catalog.unlistable, {
+    "us-east-1": { [CERT]: "no list handler" },
+  });
+
+  // The next run remembers it for that region only.
+  const second = make();
+  await setup(second, { args, stored: { "type-catalog": catalog } }).run();
+  assertEquals(certCalls(second), ["us-east-2"]);
+  assertEquals(second.callsTo("cfn", "ListTypes").length, 0);
+
+  // A catalog from before 2026.12.26.3 skipped it everywhere: rebuilt.
+  const third = make();
+  await setup(third, {
+    args,
+    stored: {
+      "type-catalog": { ...catalog, unlistable: { [CERT]: "no list handler" } },
+    },
+  }).run();
+  assertEquals(third.callsTo("cfn", "ListTypes").length > 0, true);
+  assertEquals(certCalls(third), regions);
 });

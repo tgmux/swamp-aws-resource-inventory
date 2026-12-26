@@ -232,8 +232,11 @@ const CatalogSchema = z.object({
   builtAt: z.string(),
   builtIn: z.string(),
   types: z.array(z.string()),
-  unlistable: z.record(z.string(), z.string()).describe(
-    "Types Cloud Control can't list on their own, with the reason.",
+  // Up to 2026.12.26.2 this was one list for all regions, so a type one region
+  // could not list was skipped in every other. Such a catalog doesn't parse, and
+  // is rebuilt.
+  unlistable: z.record(z.string(), z.record(z.string(), z.string())).describe(
+    "Per region, the types Cloud Control can't list on their own, with the reason.",
   ),
   denied: z.record(z.string(), z.string()).default({}).describe(
     "Types the credentials' own policies don't allow listing; skipped until the catalog is rebuilt.",
@@ -623,7 +626,7 @@ const MAX_ERRORS = 20;
 /** Behavior type that inventories every AWS resource into Postgres or files. */
 export const behavior = {
   type: "@dodgy-cloud/aws-resource-inventory",
-  version: "2026.12.26.2",
+  version: "2026.12.26.3",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
@@ -642,6 +645,12 @@ export const behavior = {
       toVersion: "2026.12.26.2",
       description:
         "No argument changes. Redshift Serverless is read only when onlyTypes names it, because listing it can create a service role.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.26.3",
+      description:
+        "No argument changes. Types that can't be listed are remembered per region; the cached type catalog is rebuilt once.",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -996,7 +1005,7 @@ export const behavior = {
           },
         );
 
-        // ---- Cloud Control catalog: every type, minus the learned unlistable.
+        // ---- Cloud Control catalog: every type, and what each region can't list.
         let catalog: Catalog | null = null;
         const maxAgeMs = (args.catalogMaxAgeDays ?? 7) * 86_400_000;
         if (!args.refreshCatalog) {
@@ -1064,9 +1073,12 @@ export const behavior = {
             }. Use full names, or prefixes ending in :: or *`,
           );
         }
-        const unlistable = new Map(Object.entries(catalog?.unlistable ?? {}));
-        // Learned by versions that could not list them by parent.
-        for (const t of PARENT_TYPES.keys()) unlistable.delete(t);
+        /** By region, since regions differ in what they can list. */
+        const unlistable = new Map(
+          Object.entries(catalog?.unlistable ?? {}).map((
+            [region, types],
+          ) => [region, new Map(Object.entries(types))]),
+        );
         /** Learned identity-policy denials, skipped on later runs. */
         const denied = new Map(Object.entries(catalog?.denied ?? {}));
         for (const [t, r] of denied) deniedTypes.set(t, r);
@@ -1092,6 +1104,8 @@ export const behavior = {
           let listed = 0;
           let count = 0;
           const cc = clients.cloudControl(region);
+          const skip = unlistable.get(region) ?? new Map<string, string>();
+          unlistable.set(region, skip);
           try {
             /** Types throttled past the SDK's retries, tried again at the end. */
             const throttled: string[] = [];
@@ -1168,7 +1182,7 @@ export const behavior = {
               }
             };
             const listOne = async (type: string, retry: boolean) => {
-              if (unlistable.has(type) || denied.has(type)) {
+              if (skip.has(type) || denied.has(type)) {
                 if (denied.has(type)) typesDenied++;
                 return;
               }
@@ -1205,7 +1219,7 @@ export const behavior = {
                   if (outcome.confirmed) done.push(type);
                   break;
                 case "unlistable":
-                  unlistable.set(type, outcome.reason);
+                  skip.set(type, outcome.reason);
                   break;
                 case "denied":
                   typesDenied++;
@@ -1365,7 +1379,14 @@ export const behavior = {
             await context.writeResource("catalog", "type-catalog", {
               ...catalog,
               unlistable: Object.fromEntries(
-                [...unlistable].sort(([a], [b]) => a.localeCompare(b)),
+                [...unlistable].filter(([, types]) => types.size > 0)
+                  .sort(([a], [b]) => a.localeCompare(b))
+                  .map(([region, types]) => [
+                    region,
+                    Object.fromEntries(
+                      [...types].sort(([a], [b]) => a.localeCompare(b)),
+                    ),
+                  ]),
               ),
               denied: Object.fromEntries(
                 [...denied].sort(([a], [b]) => a.localeCompare(b)),
