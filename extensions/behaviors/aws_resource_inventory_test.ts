@@ -1505,3 +1505,100 @@ Deno.test("known parent-needing types are never called", async () => {
       (t.written("type-catalog")!.unlistable as Record<string, string>),
   );
 });
+
+Deno.test("output files: a scan writes JSON and CSV with no database, and builds on the last one", async () => {
+  const contents = new Map<string, Uint8Array>();
+  const context = (overrides: Record<string, unknown> = {}) => {
+    const test = createModelTestContext({
+      globalArgs: { homeRegion: "us-east-2", label: "test", output: "files" },
+      methodName: "scan",
+    });
+    Object.assign(test.context, {
+      modelId: "m1",
+      createFileWriter: (_spec: string, name: string) => ({
+        writeText: (text: string) => {
+          contents.set(name, new TextEncoder().encode(text));
+          return Promise.resolve({ name });
+        },
+      }),
+      dataRepository: {
+        getContent: (_t: unknown, _id: string, name: string) =>
+          Promise.resolve(contents.get(name) ?? null),
+        findByName: (_t: unknown, _id: string, name: string) =>
+          Promise.resolve(contents.has(name) ? { name } : null),
+      },
+      ...overrides,
+    });
+    return test;
+  };
+  const scan = (c: ReturnType<typeof context>) =>
+    behavior.methods.scan.execute(
+      { mode: "auto", _clients: account() } as never,
+      c.context as never,
+    );
+  const first = context();
+  const { dataHandles } = await scan(first);
+  const names = dataHandles.map((h) => h.name);
+  assert(names.includes("inventory") && names.includes("inventory-csv"));
+  const summary = first.getWrittenResources().find((r) => r.name === "summary")!
+    .data as Record<string, unknown>;
+  assertEquals(summary.output, "files");
+  assertEquals(summary.databaseSchema, null);
+  assertEquals(summary.inserted, summary.resources);
+  const json = JSON.parse(new TextDecoder().decode(contents.get("inventory")));
+  assertEquals(json.resources.length, summary.resources);
+
+  const second = context();
+  await scan(second);
+  const again = second.getWrittenResources().find((r) => r.name === "summary")!
+    .data as Record<string, unknown>;
+  assertEquals([again.inserted, again.removed], [0, 0]);
+  assertEquals(again.updated, summary.resources);
+
+  // Listed, but its content is gone: not a first scan.
+  const before = contents.get("inventory-csv");
+  const lost = context({
+    dataRepository: {
+      getContent: () => Promise.resolve(null),
+      findByName: () => Promise.resolve({ name: "inventory" }),
+    },
+  });
+  await assertRejects(() => scan(lost), Error, "its content is missing");
+  assertEquals(contents.get("inventory-csv"), before);
+
+  const old = context({ createFileWriter: undefined });
+  await assertRejects(() => scan(old), Error, "output files needs");
+});
+
+Deno.test("output postgres without a databaseUrl fails before reading AWS", async () => {
+  const fake = account();
+  const test = createModelTestContext({
+    globalArgs: { homeRegion: "us-east-2" },
+    methodName: "scan",
+  });
+  await assertRejects(
+    () =>
+      behavior.methods.scan.execute(
+        { mode: "auto", _clients: fake } as never,
+        test.context as never,
+      ),
+    Error,
+    "databaseUrl is required",
+  );
+  assertEquals(fake.calls, []);
+});
+
+Deno.test("upgrading keeps an existing definition as it is, on Postgres", () => {
+  const old = {
+    homeRegion: "us-east-2",
+    databaseUrl: "postgres://unused",
+    databaseSchema: "aws_inventory",
+  };
+  const upgraded = behavior.upgrades.reduce<Record<string, unknown>>(
+    (args, u) => u.upgradeAttributes(args),
+    old,
+  );
+  assertEquals(upgraded, old);
+  assertEquals(behavior.globalArguments.parse(upgraded).output, "postgres");
+  assertEquals(behavior.upgrades.at(-1)!.toVersion, behavior.version);
+});

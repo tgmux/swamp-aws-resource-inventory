@@ -1,7 +1,7 @@
 # @dodgy-cloud/aws-resource-inventory
 
 A [swamp](https://swamp.club) behavior that inventories every resource in an AWS
-account, in every enabled region, into Postgres.
+account, in every enabled region, into Postgres or into files.
 
 - **Regions are discovered**, not listed: `DescribeRegions` finds every enabled
   region, so a region someone forgot about is still read.
@@ -19,7 +19,10 @@ account, in every enabled region, into Postgres.
   there, in a part of the account the scan actually read, gets `removed_at`.
   Every successful scan is logged.
 
-Read-only against AWS. Exports to other formats are meant to read from Postgres.
+- **Or files, with no database.** Set `output: files` to keep the same record as
+  a JSON file and a CSV in swamp's datastore (see [Files](#files)).
+
+Read-only against AWS.
 
 ## Usage
 
@@ -48,16 +51,26 @@ swamp behavior run resource-inventory-prod scan
 
 One definition per account; a workflow can `forEach` over them.
 
+To do without a database:
+
+```yaml
+globalArguments:
+  homeRegion: us-east-2
+  label: dev
+  output: files
+```
+
 ### Global arguments
 
-| Argument                                         | Description                                                                                          |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `accessKeyId`, `secretAccessKey`, `sessionToken` | Optional credentials (sensitive; use `vault.get`). Set both keys or none; a blank value is an error. |
-| `homeRegion`                                     | Region for account-level calls (STS, DescribeRegions, ListIndexes, ListTypes). Default `us-east-2`.  |
-| `label`                                          | Free-form label stored on every row, e.g. the profile name.                                          |
-| `skipRegions`                                    | Regions never to read, e.g. unreachable ones. Their rows are left as they are. Default `[]`.         |
-| `databaseUrl`                                    | Postgres connection URL (sensitive): store it with `swamp vault put` and wire it with `vault.get`.   |
-| `databaseSchema`                                 | Schema for the tables, created if missing. A lower-case identifier. Default `aws_inventory`.         |
+| Argument                                         | Description                                                                                                                         |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `accessKeyId`, `secretAccessKey`, `sessionToken` | Optional credentials (sensitive; use `vault.get`). Set both keys or none; a blank value is an error.                                |
+| `homeRegion`                                     | Region for account-level calls (STS, DescribeRegions, ListIndexes, ListTypes). Default `us-east-2`.                                 |
+| `label`                                          | Free-form label stored on every row, e.g. the profile name.                                                                         |
+| `skipRegions`                                    | Regions never to read, e.g. unreachable ones. Their rows are left as they are. Default `[]`.                                        |
+| `output`                                         | `postgres` (default) or `files`.                                                                                                    |
+| `databaseUrl`                                    | Postgres connection URL (sensitive), required for `output: postgres`: store it with `swamp vault put` and wire it with `vault.get`. |
+| `databaseSchema`                                 | Schema for the tables, created if missing. A lower-case identifier. Default `aws_inventory`.                                        |
 
 ### `scan` arguments
 
@@ -103,7 +116,31 @@ FROM aws_inventory.current_resources
 GROUP BY 1, 2, 3 ORDER BY 4 DESC;
 ```
 
-### When rows are marked removed
+## Files
+
+With `output: files` a scan writes two swamp files on the behavior, and the
+database arguments are ignored:
+
+- `inventory` (JSON): every resource ever seen, with the same fields as the
+  Postgres table in camelCase, including `firstSeenAt`, `lastSeenAt` and
+  `removedAt`. The next scan reads it back and builds on it. If it can't be read
+  the scan fails rather than start the history over.
+- `inventory-csv`: the resources that are not removed.
+
+```sh
+swamp data query 'behavior("resource-inventory-dev") && name == "inventory"' --select content
+```
+
+Swamp keeps the last 20 versions of each. Properties are stored as AWS returns
+them, so anyone who can read the behavior's data can read them. The whole file
+is rewritten on every scan, and a scan fails once the JSON passes about 500 MB:
+for a full sweep of a large account, prefer Postgres.
+
+The two files are written one after the other. If a scan fails between them, the
+CSV can be newer than the JSON until the next successful scan. To start the
+history over, delete it with `swamp data delete <behavior> inventory`.
+
+## When rows are marked removed
 
 Only where the scan knows it saw everything:
 

@@ -1,6 +1,6 @@
 /**
  * Inventories every resource in an AWS account, in every enabled region, into
- * Postgres.
+ * Postgres or, with `output: files`, into swamp files (JSON and CSV).
  *
  * Each region is read from AWS Resource Explorer when the account has an index
  * there with an unfiltered default view (or an aggregator index covers it):
@@ -50,6 +50,7 @@ import {
   redact,
   type ResourceRow,
 } from "./_lib/store.ts";
+import { FileStore } from "./_lib/file_store.ts";
 
 export type { ClientFactory, ScanClient } from "./_lib/aws.ts";
 export type {
@@ -76,10 +77,13 @@ const GlobalArgsSchema = z.object({
     "Free-form account label stored on every row, e.g. the profile name.",
   ),
   skipRegions: z.array(z.string()).default([]).describe(
-    "Regions never to read, e.g. ones whose endpoints are unreachable from where swamp runs. Their rows in Postgres are left as they are.",
+    "Regions never to read, e.g. ones whose endpoints are unreachable from where swamp runs. Their stored rows are left as they are.",
   ),
-  databaseUrl: z.string().min(1).meta({ sensitive: true }).describe(
-    "Postgres connection URL, including credentials and sslmode. Store it with swamp vault put and wire it with a vault.get(...) expression.",
+  output: z.enum(["postgres", "files"]).default("postgres").describe(
+    "Where the inventory goes. postgres: tables in databaseUrl. files: swamp files on this behavior, inventory (JSON, with history) and inventory-csv (current resources).",
+  ),
+  databaseUrl: z.string().min(1).meta({ sensitive: true }).optional().describe(
+    "Postgres connection URL, including credentials and sslmode. Required when output is postgres. Store it with swamp vault put and wire it with a vault.get(...) expression.",
   ),
   databaseSchema: z.string().default("aws_inventory").describe(
     "Postgres schema for the tables; created if missing.",
@@ -160,7 +164,10 @@ const SummarySchema = z.object({
   label: z.string().nullable(),
   homeRegion: z.string(),
   mode: z.string(),
-  databaseSchema: z.string(),
+  output: z.enum(["postgres", "files"]).default("postgres"),
+  databaseSchema: z.string().nullable().describe(
+    "Postgres schema written to; null when output is files.",
+  ),
   regions: z.array(RegionResultSchema),
   skippedRegions: z.array(z.string()),
   disabledRegions: z.array(z.string()),
@@ -472,19 +479,80 @@ interface Context {
   readResource?: (
     instanceName: string,
   ) => Promise<Record<string, unknown> | null>;
+  // The rest is only used when output is files.
+  modelType?: unknown;
+  modelId?: string;
+  createFileWriter?: (
+    specName: string,
+    name: string,
+  ) => { writeText: (text: string) => Promise<{ name: string }> };
+  dataRepository?: {
+    getContent: (
+      type: unknown,
+      modelId: string,
+      dataName: string,
+    ) => Promise<Uint8Array | null>;
+    findByName: (
+      type: unknown,
+      modelId: string,
+      dataName: string,
+    ) => Promise<unknown>;
+  };
+}
+
+/** A FileStore on this behavior's swamp files; handles go to `handles`. */
+function fileStoreFor(
+  context: Context,
+  handles: { name: string }[],
+): FileStore {
+  const { createFileWriter, dataRepository, modelId, modelType } = context;
+  if (!createFileWriter || !dataRepository || !modelId) {
+    throw new Error("output files needs a swamp version with file outputs");
+  }
+  const write = async (name: string, text: string) => {
+    handles.push(await createFileWriter(name, name).writeText(text));
+  };
+  return new FileStore({
+    read: async () => {
+      const bytes = await dataRepository.getContent(
+        modelType,
+        modelId,
+        "inventory",
+      );
+      if (bytes) return new TextDecoder().decode(bytes);
+      // No content is only a first scan when swamp has no record of the file
+      // either; otherwise its content is missing, not empty.
+      if (await dataRepository.findByName(modelType, modelId, "inventory")) {
+        throw new Error(
+          "swamp lists the stored inventory file but its content is missing; sync or restore the datastore, or delete the behavior's inventory data to start the history over",
+        );
+      }
+      return null;
+    },
+    writeJson: (text) => write("inventory", text),
+    writeCsv: (text) => write("inventory-csv", text),
+  });
 }
 
 const MAX_ERRORS = 20;
 
-/** Behavior type that inventories every AWS resource into Postgres. */
+/** Behavior type that inventories every AWS resource into Postgres or files. */
 export const behavior = {
   type: "@dodgy-cloud/aws-resource-inventory",
-  version: "2026.12.13.1",
+  version: "2026.12.25.1",
   globalArguments: GlobalArgsSchema,
+  upgrades: [
+    {
+      toVersion: "2026.12.25.1",
+      description:
+        "Add output (default postgres); databaseUrl is only required for postgres. Existing arguments stay as they are.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   resources: {
     scan: {
       description:
-        "Result of the latest scan: per-region source, coverage and errors, and what changed in Postgres",
+        "Result of the latest scan: per-region source, coverage and errors, and what changed in the inventory",
       schema: SummarySchema,
       lifetime: "infinite",
       garbageCollection: 20,
@@ -497,10 +565,25 @@ export const behavior = {
       garbageCollection: 5,
     },
   },
+  files: {
+    inventory: {
+      description:
+        "With output files: every resource seen, as JSON, with first and last seen times and removedAt",
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 20,
+    },
+    "inventory-csv": {
+      description: "With output files: the current resources, as CSV",
+      contentType: "text/csv",
+      lifetime: "infinite",
+      garbageCollection: 20,
+    },
+  },
   methods: {
     scan: {
       description:
-        "Read every resource in every enabled region (Resource Explorer where available, Cloud Control elsewhere) and upsert it into Postgres",
+        "Read every resource in every enabled region (Resource Explorer where available, Cloud Control elsewhere) and store it in Postgres or files",
       arguments: ScanArgsSchema,
       execute: async (
         // `_clients` and `_store` are for tests only; not in the schema.
@@ -516,11 +599,24 @@ export const behavior = {
         const label = g.label ?? null;
         const mode = args.mode ?? "auto";
         const timeoutSeconds = args.callTimeoutSeconds ?? 120;
-        const schema = checkSchemaName(g.databaseSchema ?? "aws_inventory");
+        const output = g.output ?? "postgres";
+        const schema = output === "postgres"
+          ? checkSchemaName(g.databaseSchema ?? "aws_inventory")
+          : null;
         const credentials = credentialsFrom(g);
         const clients = args._clients ?? sdkClients(credentials);
         // Built now so a bad URL fails before the scan, not an hour into it.
-        const store = args._store ?? new PgStore(g.databaseUrl, schema);
+        const handles: { name: string }[] = [];
+        const makeStore = (): InventoryStore => {
+          if (schema === null) return fileStoreFor(context, handles);
+          if (!g.databaseUrl) {
+            throw new Error(
+              "databaseUrl is required when output is postgres; set output to files to do without a database",
+            );
+          }
+          return new PgStore(g.databaseUrl, schema);
+        };
+        const store = args._store ?? makeStore();
         const includeGlobal = args.includeGlobal ?? true;
         const typeFilter = args.onlyTypes?.length ? args.onlyTypes : null;
         const filtered = (t: string) =>
@@ -1067,8 +1163,7 @@ export const behavior = {
           );
         }
 
-        const handles = [];
-        // Save what the sweep learned even if the database write fails.
+        // Save what the sweep learned even if storing the inventory fails.
         if (catalog) {
           handles.push(
             await context.writeResource("catalog", "type-catalog", {
@@ -1104,10 +1199,13 @@ export const behavior = {
             ),
           });
         } catch (e) {
+          const reason = g.databaseUrl
+            ? redact(errorText(e), g.databaseUrl)
+            : errorText(e);
           throw new Error(
-            `Writing ${rows.size} resources to Postgres failed (nothing was changed): ${
-              redact(errorText(e), g.databaseUrl)
-            }`,
+            output === "files"
+              ? `Writing ${rows.size} resources to files failed (the stored history was not changed): ${reason}`
+              : `Writing ${rows.size} resources to Postgres failed (nothing was changed): ${reason}`,
           );
         } finally {
           await store.close().catch(() => {});
@@ -1120,6 +1218,7 @@ export const behavior = {
             label,
             homeRegion,
             mode,
+            output,
             databaseSchema: schema,
             regions: results,
             skippedRegions,
