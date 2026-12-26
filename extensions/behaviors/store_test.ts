@@ -261,6 +261,45 @@ Deno.test({
     }),
 });
 
+Deno.test({
+  name: "store: secrets an older version stored are cleaned, in every batch",
+  ...opts,
+  fn: () =>
+    withSchema(async (store, q, schema) => {
+      const old = Array.from(
+        { length: 2100 },
+        (_, n) => row(`fn-${n}`, { resourceType: "AWS::Lambda::Function" }),
+      );
+      await store.write(scan([...old, row("vpc-1")], []));
+      // As version 2026.12.25.1 stored them, some already removed.
+      await q(
+        `UPDATE ${schema}.resources SET removed_at = now(), properties =
+           '{"Environment": {"Variables": {"TOKEN": "hunter2"}}}'
+         WHERE resource_type = 'AWS::Lambda::Function'`,
+      );
+      await q(
+        `UPDATE ${schema}.resources SET properties = NULL
+         WHERE resource_key = 'fn-7'`,
+      );
+      await store.write(scan([], []));
+      const rows = await q(
+        `SELECT properties, count(*)::int AS n FROM ${schema}.resources
+         GROUP BY properties ORDER BY n DESC, properties NULLS LAST`,
+      );
+      assertEquals(
+        rows,
+        [
+          {
+            properties: { Environment: { Variables: { TOKEN: "[redacted]" } } },
+            n: 2099,
+          },
+          { properties: { VpcId: "vpc-1" }, n: 1 },
+          { properties: null, n: 1 },
+        ].sort((a, b) => b.n - a.n) as unknown[],
+      );
+    }),
+});
+
 Deno.test("a bad database URL fails at once without showing the password", () => {
   for (
     const bad of [

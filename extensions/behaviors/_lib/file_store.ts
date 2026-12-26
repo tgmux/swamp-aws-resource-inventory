@@ -16,6 +16,7 @@ import type {
   ScanWrite,
   WriteResult,
 } from "./store.ts";
+import { redactProperties } from "./sensitive.ts";
 
 /** A resource with its history, as the JSON file holds it. */
 export interface StoredRow extends ResourceRow {
@@ -90,7 +91,12 @@ function parsePrevious(text: string): StoredRow[] {
   if (file?.formatVersion !== 1 || !Array.isArray(file.resources)) {
     throw new Error("the stored inventory file is not in a known format");
   }
-  return file.resources;
+  // Versions before 2026.12.26.1 stored plain-text secrets, and a resource that
+  // is gone is never read again, so its old row is cleaned here.
+  return file.resources.map((r) => ({
+    ...r,
+    properties: r.properties && redactProperties(r.resourceType, r.properties),
+  }));
 }
 
 /** Keeps the inventory in swamp files, with the Postgres store's semantics. */

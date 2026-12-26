@@ -57,7 +57,8 @@ export const METRICS: ReadonlyMap<string, UsageMetric> = new Map([
   ["AWS::EFS::FileSystem", {
     namespace: "AWS/EFS",
     metric: "ClientConnections",
-    unit: "connections",
+    // Each client counts once a minute.
+    unit: "connection-minutes",
     dimension: "FileSystemId",
     kind: "total",
   }],
@@ -71,7 +72,7 @@ export const UsageRowSchema = z.object({
   metric: z.string().describe("CloudWatch metric, as namespace/name."),
   unit: z.string(),
   daysWithData: z.number().describe(
-    "Days CloudWatch had data for. 0 means it recorded nothing: a stopped server, or a file system nobody mounted.",
+    "Days CloudWatch had data for. 0 means it recorded nothing: a stopped server, a file system nobody mounted, a load balancer without requests, or something created today.",
   ),
   total: z.number().nullable().describe(
     "Sum over the period; null for levels (CPU, database connections) and without data.",
@@ -86,8 +87,19 @@ export const UsageRowSchema = z.object({
 
 type UsageRow = z.infer<typeof UsageRowSchema>;
 
-/** Network and gateway load balancers count bytes, not requests. */
+/**
+ * RDS also lists DocumentDB and Neptune instances. DocumentDB has the same
+ * metric in its own namespace; Neptune has no such metric, so it is left out.
+ */
+const engineOf = (row: ResourceRow) => String(row.properties?.Engine ?? "");
+
+/** Whether a listed resource has a metric to read. */
+export const isMeasured = (row: ResourceRow) => engineOf(row) !== "neptune";
+
+/** The metric for one resource; some types need more than one. */
 function metricFor(metric: UsageMetric, row: ResourceRow): UsageMetric {
+  if (engineOf(row) === "docdb") return { ...metric, namespace: "AWS/DocDB" };
+  // Network and gateway load balancers count bytes, not requests.
   if (row.resourceType !== LOAD_BALANCER) return metric;
   const kind = row.identifier?.split(":loadbalancer/")[1]?.split("/")[0];
   if (kind === "app") return metric;
@@ -135,6 +147,7 @@ export async function measure(
     }));
   });
   const values = new Map<string, number[]>();
+  const complete = new Set<string>();
   for (let at = 0; at < queries.length; at += QUERIES_PER_CALL) {
     let NextToken: string | undefined;
     do {
@@ -148,15 +161,19 @@ export async function measure(
         { abortSignal: signal },
       );
       for (const r of page.MetricDataResults ?? []) {
-        // Missing data must not read as an idle resource.
-        if (r.StatusCode === "InternalError" || r.StatusCode === "Forbidden") {
-          throw new Error(`CloudWatch could not read ${r.Label ?? r.Id}`);
-        }
         const id = r.Id ?? "";
+        if (r.StatusCode === "Complete") complete.add(id);
         values.set(id, [...(values.get(id) ?? []), ...(r.Values ?? [])]);
       }
       NextToken = page.NextToken;
     } while (NextToken);
+  }
+  // Data that is missing, partial or refused must not read as an idle resource.
+  const unread = queries.filter((q) => !complete.has(q.Id!)).length;
+  if (unread > 0) {
+    throw new Error(
+      `CloudWatch did not return complete data for ${unread} of ${queries.length} metrics`,
+    );
   }
   return rows.map((row, i) => {
     const m = metricFor(metric, row);

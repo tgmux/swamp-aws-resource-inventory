@@ -1936,6 +1936,7 @@ Deno.test("usage: pages are joined, and more than 500 queries are split", async 
   }, (i) => ({
     MetricDataResults: (i.MetricDataQueries as Query[]).map((q) => ({
       Id: q.Id,
+      StatusCode: i.NextToken ? "Complete" : "PartialData",
       Values: [i.NextToken ? 3 : 1],
     })),
     NextToken: i.NextToken ? undefined : "more",
@@ -1945,19 +1946,241 @@ Deno.test("usage: pages are joined, and more than 500 queries are split", async 
   assert(usage.resources.every((r) => r.daysWithData === 2 && r.average === 2));
 });
 
-Deno.test("usage: a failed metric read is an error, never an idle resource", async () => {
+Deno.test("usage: data that is refused, partial or missing is an error, never an idle resource", async () => {
+  for (
+    const StatusCode of ["InternalError", "Forbidden", "PartialData", null]
+  ) {
+    const { usage } = await runUsage({
+      "AWS::EC2::Instance": [described("i-1")],
+      "AWS::EFS::FileSystem": [described("fs-1")],
+    }, (i) => ({
+      MetricDataResults: (i.MetricDataQueries as Query[]).flatMap((q) => {
+        const ok = q.MetricStat.Metric.Namespace !== "AWS/EC2";
+        if (!ok && StatusCode === null) return [];
+        return [{
+          Id: q.Id,
+          StatusCode: ok ? "Complete" : StatusCode,
+          Values: [],
+        }];
+      }),
+    }));
+    assertEquals(usage.resources.map((r) => r.identifier), ["fs-1"]);
+    assertEquals(usage.errors.map((e) => e.type), ["AWS::EC2::Instance"]);
+  }
+});
+
+Deno.test("usage: an unreachable service is an error; one confirmed absent is not", async () => {
+  const run = (error: Error) => {
+    const fake = account({
+      "cc:*:ListResources": (i) => {
+        if (i.TypeName === "AWS::RDS::DBInstance") throw error;
+        return { ResourceDescriptions: [] };
+      },
+    });
+    const test = createModelTestContext({
+      globalArgs: { homeRegion: "us-east-2" },
+      methodName: "usage",
+    });
+    return behavior.methods.usage.execute(
+      { onlyRegions: ["us-east-2"], _clients: fake } as never,
+      test.context as never,
+    ).then(() =>
+      (test.getWrittenResources()[0].data as { errors: { type: string }[] })
+        .errors.map((e) => e.type)
+    );
+  };
+  assertEquals(
+    await run(awsError("GeneralServiceException", "UnknownHostException: rds")),
+    ["AWS::RDS::DBInstance"],
+  );
+  assertEquals(await run(awsError("TypeNotFoundException", "no")), []);
+});
+
+Deno.test("usage: when nothing can be read it fails instead of saving nothing", async () => {
+  await assertRejects(
+    () =>
+      runUsage({
+        "AWS::EC2::Instance": [described("i-1")],
+        "AWS::RDS::DBInstance": [described("db-1")],
+        "AWS::EC2::NatGateway": [described("nat-1")],
+        "AWS::ElasticLoadBalancingV2::LoadBalancer": [described("lb-1")],
+        "AWS::EFS::FileSystem": [described("fs-1")],
+      }, () => {
+        throw awsError("AccessDenied", "no");
+      }),
+    Error,
+    "Nothing could be read",
+  );
+});
+
+Deno.test("usage: DocumentDB has its own namespace, and Neptune is left out", async () => {
   const { usage } = await runUsage({
-    "AWS::EC2::Instance": [described("i-1")],
-    "AWS::EFS::FileSystem": [described("fs-1")],
+    "AWS::RDS::DBInstance": [
+      described("pg", { Engine: "postgres" }),
+      described("doc", { Engine: "docdb" }),
+      described("graph", { Engine: "neptune" }),
+    ],
   }, (i) => ({
     MetricDataResults: (i.MetricDataQueries as Query[]).map((q) => ({
       Id: q.Id,
-      StatusCode: q.MetricStat.Metric.Namespace === "AWS/EC2"
-        ? "InternalError"
-        : "Complete",
-      Values: [],
+      StatusCode: "Complete",
+      Values: [1],
     })),
   }));
-  assertEquals(usage.resources.map((r) => r.identifier), ["fs-1"]);
-  assertEquals(usage.errors.map((e) => e.type), ["AWS::EC2::Instance"]);
+  assertEquals(usage.resources.map((r) => [r.identifier, r.metric]), [
+    ["doc", "AWS/DocDB/DatabaseConnections"],
+    ["pg", "AWS/RDS/DatabaseConnections"],
+  ]);
+});
+
+Deno.test("load balancer listeners are listed by load balancer ARN", async () => {
+  const LB = "AWS::ElasticLoadBalancingV2::LoadBalancer";
+  const LISTENER = "AWS::ElasticLoadBalancingV2::Listener";
+  const fake = accountWith([LB, LISTENER], (i) => ({
+    ResourceDescriptions: [
+      described(i.TypeName === LB ? "lb-arn" : "listener-1"),
+    ],
+  }));
+  await setup(fake, {
+    args: { onlyTypes: [LISTENER], onlyRegions: ["us-east-2"] },
+  }).run();
+  assertEquals(
+    fake.ccCallsFor(LISTENER).map((c) =>
+      JSON.parse(c.input.ResourceModel as string)
+    ),
+    [{ LoadBalancerArn: "lb-arn" }],
+  );
+});
+
+Deno.test("one cluster's failure keeps the others' children, and covers none", async () => {
+  const ENTRY = "AWS::EKS::AccessEntry";
+  const run = async (error: Error) => {
+    const fake = accountWith([CLUSTER, ENTRY, "AWS::EC2::VPC"], (i) => {
+      if (i.TypeName === "AWS::EC2::VPC") return { ResourceDescriptions: [] };
+      if (i.TypeName === CLUSTER) {
+        return { ResourceDescriptions: [described("a"), described("b")] };
+      }
+      if ((i.ResourceModel as string).includes('"a"')) throw error;
+      return { ResourceDescriptions: [described("role|b")] };
+    });
+    const t = setup(fake, {
+      args: {
+        onlyTypes: [ENTRY, "AWS::EC2::VPC"],
+        onlyRegions: ["us-east-2"],
+      },
+    });
+    await t.run();
+    assertEquals(t.scan().rows.map((r) => r.identifier), ["role|b"]);
+    return {
+      covered: t.scan().covered[0].types?.includes(ENTRY),
+      errors: regionOf(t.written("summary")!, "us-east-2").typeErrors,
+      unlistable: (t.written("type-catalog")!.unlistable as Input)[ENTRY],
+    };
+  };
+  // A cluster without access entries has none; that is an answer.
+  assertEquals(
+    await run(awsError(
+      "InvalidRequestException",
+      "The cluster's authentication mode must be set to one of [API, API_AND_CONFIG_MAP] to perform this operation.",
+    )),
+    { covered: true, errors: 0, unlistable: undefined },
+  );
+  // "Needs input" from one parent must not stop the type everywhere.
+  for (const message of ["try later", "Value null at 'clusterName'"]) {
+    assertEquals(
+      await run(awsError("GeneralServiceException", message)),
+      { covered: false, errors: 1, unlistable: undefined },
+    );
+  }
+});
+
+Deno.test("listing secrets also retires the rows of the type no longer listed", async () => {
+  const fake = accountWith(
+    ["AWS::SecretsManager::Secret"],
+    () => ({ ResourceDescriptions: [] }),
+  );
+  const t = setup(fake, { args: { mode: "cloud-control" } });
+  await t.run();
+  assertEquals(
+    t.scan().covered.find((c) => c.region === "us-east-2")?.types?.sort(),
+    [
+      "AWS::SecretsManager::Secret",
+      "AWS::SecretsManager::SecretTargetAttachment",
+    ],
+  );
+});
+
+Deno.test("secret values are found under every name AWS gives them", () => {
+  const hidden: [string, Input][] = [
+    ["AWS::Batch::JobDefinition", {
+      EksProperties: {
+        PodProperties: { Containers: [{ Env: [{ Name: "A", Value: "x" }] }] },
+      },
+    }],
+    ["AWS::ECS::TaskDefinition", {
+      LogConfiguration: { Options: { "splunk-token": "x" } },
+    }],
+    ["AWS::AppRunner::Service", {
+      RuntimeEnvironmentVariables: [{ Name: "A", Value: "x" }],
+    }],
+    ["AWS::SageMaker::AppImageConfig", {
+      ContainerEnvironmentVariables: [{ Key: "A", Value: "x" }],
+    }],
+    ["AWS::GameLift::ContainerGroupDefinition", {
+      EnvironmentOverride: [{ Name: "A", Value: "x" }],
+    }],
+    ["AWS::CodePipeline::Pipeline", {
+      Configuration: { EnvironmentVariables: '[{"name":"A","value":"x"}]' },
+    }],
+    ["AWS::ApiGateway::ApiKey", { Value: "x" }],
+    ["AWS::CloudFront::Distribution", {
+      OriginCustomHeaders: [{ HeaderName: "A", HeaderValue: "x" }],
+    }],
+    ["AWS::ImageBuilder::ImageRecipe", { UserDataOverride: "x" }],
+    ["AWS::EC2::EC2Fleet", { LaunchTemplateSpecificationUserData: "x" }],
+    ...[
+      "--api-key",
+      "AccessToken",
+      "AuthKey",
+      "auth_token",
+      "client_secret",
+      "ConnectionString",
+      "Passphrase",
+      "PreSharedKey",
+      "PrivateKey",
+      "Secret",
+      "SecretAccessKey",
+      "SecretString",
+      "SecretToken",
+    ].map((k): [string, Input] => ["AWS::Glue::Job", { Args: { [k]: "x" } }]),
+  ];
+  for (const [type, properties] of hidden) {
+    const out = JSON.stringify(redactProperties(type, properties));
+    assertStringIncludes(out, REDACTED, `${type} ${out}`);
+    assert(!/"x"|\\"x/.test(out), `${type} ${out}`);
+  }
+});
+
+Deno.test("harmless properties and pointers to secrets are kept", () => {
+  const kept: [string, Input][] = [
+    ["AWS::EC2::LaunchTemplate", {
+      MetadataOptions: { HttpTokens: "required" },
+      ClientToken: "abc",
+      KeyName: "ops",
+    }],
+    ["AWS::Glue::Job", {
+      Password: "{{resolve:secretsmanager:db}}",
+      SecretKey: "",
+      ApiKeyId: "k1",
+      ApiKeySourceType: "HEADER",
+      Environment: "production",
+    }],
+    ["AWS::IoTSiteWise::AssetModel", {
+      Variables: [{ Name: "t", Value: { PropertyId: "p-1" } }],
+    }],
+    ["AWS::KMS::Key", { EnableKeyRotation: true, Tags: [{ Key: "a" }] }],
+  ];
+  for (const [type, properties] of kept) {
+    assertEquals(redactProperties(type, properties), properties);
+  }
 });

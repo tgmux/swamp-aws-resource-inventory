@@ -15,6 +15,7 @@
  * @module
  */
 import pg from "npm:pg@8.23.1";
+import { redactProperties } from "./sensitive.ts";
 
 /** One resource as a scan saw it. */
 export interface ResourceRow {
@@ -312,6 +313,8 @@ export class PgStore implements InventoryStore {
         }
       }
 
+      await this.#redactOldRows(scan.scanId);
+
       let removed = 0;
       for (const scope of scan.covered) {
         if (scope.types && !scope.types.length) continue;
@@ -357,6 +360,45 @@ export class PgStore implements InventoryStore {
     } catch (e) {
       await c.query("ROLLBACK").catch(() => {});
       throw e;
+    }
+  }
+
+  /**
+   * Versions before 2026.12.26.1 stored plain-text secrets, and a resource that
+   * is gone is never read again, so rows this scan didn't write are cleaned
+   * here. Rows already clean are read but not written.
+   */
+  async #redactOldRows(scanId: string): Promise<void> {
+    const table = `"${this.#schema}".resources`;
+    let after = "";
+    for (;;) {
+      const { rows } = await this.#client.query(
+        `SELECT resource_key, resource_type, properties FROM ${table}
+         WHERE resource_key > $1 AND last_scan_id <> $2
+           AND jsonb_typeof(properties) = 'object'
+         ORDER BY resource_key LIMIT ${BATCH}`,
+        [after, scanId],
+      );
+      if (rows.length === 0) return;
+      after = rows[rows.length - 1].resource_key;
+      const changed = (rows as {
+        resource_key: string;
+        resource_type: string;
+        properties: Record<string, unknown>;
+      }[]).flatMap((r) => {
+        const properties = redactProperties(r.resource_type, r.properties);
+        return JSON.stringify(properties) === JSON.stringify(r.properties)
+          ? []
+          : [{ resource_key: r.resource_key, properties }];
+      });
+      if (changed.length === 0) continue;
+      await this.#client.query(
+        `UPDATE ${table} AS t SET properties = x.properties
+         FROM jsonb_to_recordset($1::jsonb)
+           AS x (resource_key text, properties jsonb)
+         WHERE t.resource_key = x.resource_key`,
+        [pgJson(changed)],
+      );
     }
   }
 

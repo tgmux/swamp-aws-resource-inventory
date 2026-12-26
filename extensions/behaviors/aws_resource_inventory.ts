@@ -21,7 +21,8 @@
  * Read-only against AWS: sts:GetCallerIdentity, ec2:DescribeRegions,
  * resource-explorer-2 ListIndexes/GetIndex/GetDefaultView/GetView/ListResources,
  * cloudformation:ListTypes, cloudformation:ListResources (Cloud Control) and
- * the per-service list permissions each type's list handler needs.
+ * the per-service list permissions each type's list handler needs. The usage
+ * method also needs cloudwatch:GetMetricData.
  *
  * @module
  */
@@ -40,10 +41,12 @@ import {
   listType,
   listViewResources,
   mapPool,
+  NO_ACCESS_ENTRIES,
   PARENT_TYPES,
   type Resource,
   type ScanClient,
   sdkClients,
+  SECRET_ATTACHMENT,
   THROTTLED,
   type TypeListing,
 } from "./_lib/aws.ts";
@@ -57,7 +60,7 @@ import {
 } from "./_lib/store.ts";
 import { FileStore } from "./_lib/file_store.ts";
 import { redactProperties } from "./_lib/sensitive.ts";
-import { measure, METRICS, UsageRowSchema } from "./_lib/usage.ts";
+import { isMeasured, measure, METRICS, UsageRowSchema } from "./_lib/usage.ts";
 
 export type { ClientFactory, ScanClient } from "./_lib/aws.ts";
 export type {
@@ -145,7 +148,7 @@ const UsageArgsSchema = z.object({
     "How many regions to read at once.",
   ),
   callTimeoutSeconds: z.number().int().min(5).max(900).default(120).describe(
-    "Time limit for one listing or one batch of metrics.",
+    "Time limit for one listing, and for the metrics of one type in one region.",
   ),
 });
 
@@ -480,9 +483,18 @@ export function awsProvided(
 
 /** Types identified by the ARN of the resource they belong to, not their own. */
 const BORROWED_ARN_TYPES = new Set([
+  "AWS::APS::ResourcePolicy",
+  "AWS::ECR::PullTimeUpdateExclusion",
   "AWS::EKS::AccessEntry",
+  "AWS::EventsV2::ResourcePolicy",
+  "AWS::FMS::NotificationChannel",
+  "AWS::S3Tables::TableBucketPolicy",
+  "AWS::S3Vectors::VectorBucketPolicy",
+  "AWS::SMSVOICE::ResourcePolicy",
   "AWS::SecretsManager::ResourcePolicy",
   "AWS::SecretsManager::RotationSchedule",
+  "AWS::SecurityLake::SubscriberNotification",
+  "AWS::WAFv2::LoggingConfiguration",
 ]);
 
 /** A row from a Cloud Control resource description. */
@@ -516,6 +528,8 @@ export function rowFromCloudControl(
     properties: redactProperties(type, properties),
   };
 }
+
+type Listed = Extract<TypeListing, { kind: "listed" }>;
 
 interface Context {
   globalArgs: GlobalArgs;
@@ -1060,64 +1074,109 @@ export const behavior = {
             /** Types throttled past the SDK's retries, tried again at the end. */
             const throttled: string[] = [];
             const parents = new Map<string, TypeListing>();
-            /** List a type; one that needs a parent, for every parent. */
-            const fetchType = async (type: string): Promise<TypeListing> => {
+            /**
+             * List a type; one that needs a parent, for every parent. When one
+             * parent fails, `partial` has what the others gave.
+             */
+            const fetchType = async (
+              type: string,
+            ): Promise<
+              { outcome: TypeListing; partial?: Listed["resources"] }
+            > => {
               const parent = PARENT_TYPES.get(type);
-              if (!parent) return await call((s) => listType(cc, type, s));
+              if (!parent) {
+                return { outcome: await call((s) => listType(cc, type, s)) };
+              }
               const found = parents.get(parent.type) ??
                 await call((s) => listType(cc, parent.type, s));
               // Without the parents there is nothing to say about the children.
-              if (found.kind !== "listed") return found;
+              if (found.kind !== "listed") return { outcome: found };
               parents.set(parent.type, found);
-              const resources = [];
+              const resources: Listed["resources"] = [];
+              let failed: TypeListing | undefined;
               for (const p of found.resources) {
-                const part = await call((s) =>
-                  listType(cc, type, s, { [parent.property]: p.identifier })
-                );
-                if (part.kind === "absent") {
-                  // The parent went away, or its service did: not proof that
-                  // the other parents' children are gone.
-                  return {
+                let part: TypeListing;
+                try {
+                  part = await call((s) =>
+                    listType(cc, type, s, { [parent.property]: p.identifier })
+                  );
+                } catch (e) {
+                  if (signal?.aborted) throw e;
+                  part = { kind: "error", error: errorText(e) };
+                }
+                if (part.kind === "listed") resources.push(...part.resources);
+                else if (
+                  part.kind === "error" && NO_ACCESS_ENTRIES.test(part.error)
+                ) continue;
+                // Anything else says nothing about the type as a whole, except
+                // a denial.
+                else if (part.kind === "denied") failed ??= part;
+                else {
+                  const why = part.kind === "error"
+                    ? part.error
+                    : part.kind === "unlistable"
+                    ? part.reason
+                    : "not found";
+                  failed ??= {
                     kind: "error",
-                    error: `could not be listed for ${p.identifier}`,
+                    error: `${p.identifier}: ${why}`,
                   };
                 }
-                if (part.kind !== "listed") return part;
-                resources.push(...part.resources);
               }
-              return { kind: "listed", resources };
+              return failed
+                ? { outcome: failed, partial: resources }
+                : { outcome: { kind: "listed", resources } };
+            };
+            const keep = (type: string, found: Listed["resources"]) => {
+              for (const r of found) {
+                const row = rowFromCloudControl(
+                  type,
+                  rowRegion,
+                  r.identifier,
+                  r.properties,
+                  accountId,
+                  label,
+                );
+                if (!includeAwsManaged && awsProvided(row, accountId)) {
+                  awsManagedSkipped++;
+                  continue;
+                }
+                add(row);
+                count++;
+              }
             };
             const listOne = async (type: string, retry: boolean) => {
               if (unlistable.has(type) || denied.has(type)) {
                 if (denied.has(type)) typesDenied++;
                 return;
               }
-              let outcome;
+              let outcome: TypeListing;
+              let partial: Listed["resources"] = [];
               try {
-                outcome = await fetchType(type);
+                const fetched = await fetchType(type);
+                outcome = fetched.outcome;
+                partial = fetched.partial ?? [];
               } catch (e) {
                 if (signal?.aborted) throw e;
-                outcome = { kind: "error" as const, error: errorText(e) };
+                outcome = { kind: "error", error: errorText(e) };
               }
+              if (
+                outcome.kind === "error" && !retry &&
+                THROTTLED.test(outcome.error)
+              ) {
+                throttled.push(type);
+                return;
+              }
+              keep(type, partial);
               switch (outcome.kind) {
                 case "listed":
                   listed++;
                   done.push(type);
-                  for (const r of outcome.resources) {
-                    const row = rowFromCloudControl(
-                      type,
-                      rowRegion,
-                      r.identifier,
-                      r.properties,
-                      accountId,
-                      label,
-                    );
-                    if (!includeAwsManaged && awsProvided(row, accountId)) {
-                      awsManagedSkipped++;
-                      continue;
-                    }
-                    add(row);
-                    count++;
+                  keep(type, outcome.resources);
+                  // Rows older versions stored for the type no longer listed:
+                  // it has the secret's own ARN, so a live secret took it back.
+                  if (type === "AWS::SecretsManager::Secret") {
+                    done.push(SECRET_ATTACHMENT);
                   }
                   break;
                 case "absent":
@@ -1134,10 +1193,6 @@ export const behavior = {
                   if (outcome.identityPolicy) denied.set(type, outcome.reason);
                   break;
                 case "error":
-                  if (!retry && THROTTLED.test(outcome.error)) {
-                    throttled.push(type);
-                    break;
-                  }
                   typeErrors++;
                   if (errors.length < MAX_ERRORS) {
                     errors.push({ type, error: outcome.error });
@@ -1421,6 +1476,14 @@ export const behavior = {
         if (regions.length === 0) {
           throw new Error("No enabled region is left to read");
         }
+        for (const r of only ?? []) {
+          if (!regions.includes(r)) {
+            context.logger?.warning(
+              "Region {region} not read: it is skipped, not enabled or misspelled",
+              { region: r },
+            );
+          }
+        }
 
         const resources: z.infer<typeof UsageRowSchema>[] = [];
         const errors: { region: string; type: string; error: string }[] = [];
@@ -1431,10 +1494,12 @@ export const behavior = {
             for (const [type, metric] of METRICS) {
               try {
                 const found = await call((s) => listType(cc, type, s));
-                if (found.kind === "absent") continue;
+                if (found.kind === "absent" && found.confirmed) continue;
                 if (found.kind !== "listed") {
                   const error = found.kind === "error"
                     ? found.error
+                    : found.kind === "absent"
+                    ? "the service could not be reached"
                     : found.reason;
                   errors.push({ region, type, error });
                   continue;
@@ -1450,7 +1515,7 @@ export const behavior = {
                       null,
                     )
                   )
-                  .filter((r) => !awsProvided(r, accountId));
+                  .filter((r) => !awsProvided(r, accountId) && isMeasured(r));
                 resources.push(
                   ...await call((s) => measure(cw, metric, rows, from, to, s)),
                 );

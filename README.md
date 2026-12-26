@@ -132,9 +132,10 @@ swamp data query 'behavior("resource-inventory-dev") && name == "inventory"' --s
 ```
 
 Swamp keeps the last 20 versions of each. Properties are stored as AWS returns
-them, so anyone who can read the behavior's data can read them. The whole file
-is rewritten on every scan, and a scan fails once the JSON passes about 500 MB:
-for a full sweep of a large account, prefer Postgres.
+them, except for likely secrets (see [Things to know](#things-to-know)), and
+anyone who can read the behavior's data can read them. The whole file is
+rewritten on every scan, and a scan fails once the JSON passes about 500 MB: for
+a full sweep of a large account, prefer Postgres.
 
 The two files are written one after the other. If a scan fails between them, the
 CSV can be newer than the JSON until the next successful scan. To start the
@@ -185,12 +186,16 @@ default) in every enabled region. It doesn't touch the inventory.
 | RDS instances    | Connections, average and peak                      |
 | NAT gateways     | Bytes sent out, total                              |
 | Load balancers   | Requests (application) or bytes (network, gateway) |
-| EFS file systems | Client connections, total                          |
+| EFS file systems | Connection-minutes, total                          |
 
-`daysWithData: 0` means CloudWatch recorded nothing, as for a stopped server or
-a file system nobody mounted. Low usage doesn't prove nobody needs a resource.
-It needs `cloudwatch:GetMetricData` as well as the list permissions, and AWS
-charges for the metrics read (about $0.01 per 1,000).
+`daysWithData: 0` means CloudWatch recorded nothing: a stopped server, a file
+system nobody mounted, a load balancer without requests, or something created
+today (the period ends at 00:00 UTC). What could not be read is in `errors`,
+never shown as unused. Low usage doesn't prove nobody needs a resource: an
+application load balancer that only redirects counts no requests, for one.
+Neptune instances are left out. It needs `cloudwatch:GetMetricData` as well as
+the list permissions, and AWS charges for the metrics read (about $0.01 per
+1,000).
 
 ## Things to know
 
@@ -204,12 +209,14 @@ charges for the metrics read (about $0.01 per 1,000).
   types that need a parent are not swept, so some child resources (routes, for
   example) appear only through Resource Explorer.
 - **Secrets are kept out.** Values of environment variables, user data and
-  properties named like passwords or keys are replaced with `[redacted]` before
-  anything is stored; names and references to secrets stay. This covers the
-  usual places, not every free-text field. It applies to new scans: rows and
-  file versions stored by versions before 2026.12.26.1 keep what they hold until
-  the type is scanned again, and older file versions until they are deleted.
-- **One type is never listed.** To list
+  properties named like passwords, tokens or keys are replaced with `[redacted]`
+  before anything is stored; names and references to secrets stay. This covers
+  the usual places, not every free-text field, such as a container's command
+  line. Versions before 2026.12.26.1 stored such values. The first scan with
+  this version cleans every stored row, removed resources included, but not
+  older versions of the files or database backups: delete those yourself, and
+  consider changing the secrets.
+- **Secret attachments are never listed.** To list
   `AWS::SecretsManager::SecretTargetAttachment`, AWS reads the value of every
   secret with your credentials. Versions before 2026.12.26.1 listed it, so those
   scans show up as `GetSecretValue` calls in CloudTrail. The values were not

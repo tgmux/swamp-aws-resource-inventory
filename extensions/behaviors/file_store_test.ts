@@ -198,3 +198,26 @@ Deno.test("CSV: quoting, empty cells, and text a spreadsheet would run", () => {
   assertStringIncludes(lines[1], '"{""k"":""v""}"');
   assertStringIncludes(lines[2], ",'=HYPERLINK(1),");
 });
+
+Deno.test("file store: secrets an older version stored are cleaned, even of removed resources", async () => {
+  const files = new MemoryFiles();
+  await new FileStore(files).write(scan("s1", T1, [row("fn")], []));
+  // As version 2026.12.25.1 wrote it.
+  const old = JSON.parse(files.json!) as InventoryFile;
+  Object.assign(old.resources[0], {
+    resourceType: "AWS::Lambda::Function",
+    cfnType: "AWS::Lambda::Function",
+    properties: { Environment: { Variables: { TOKEN: "hunter2" } } },
+  });
+  files.json = JSON.stringify(old);
+  await new FileStore(files).write(scan("s2", T2, [], [{
+    region: "us-east-1",
+    source: "cloud-control",
+    types: ["AWS::Lambda::Function"],
+  }]));
+  assertEquals(files.get("fn")!.removedAt, T2);
+  assertEquals(files.get("fn")!.properties, {
+    Environment: { Variables: { TOKEN: "[redacted]" } },
+  });
+  assertEquals((files.json! + files.csv!).includes("hunter2"), false);
+});

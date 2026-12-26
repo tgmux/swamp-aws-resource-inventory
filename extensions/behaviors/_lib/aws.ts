@@ -448,13 +448,17 @@ const NEEDS_PARENT_TYPES = new Set([
   "AWS::DataZone::ProjectProfile",
 ]);
 
+/** Its old rows are retired with the secrets; see the sweep. */
+export const SECRET_ATTACHMENT = "AWS::SecretsManager::SecretTargetAttachment";
+
 /**
  * Types never to list, because AWS's list handler opens the resources to
  * answer: SecretTargetAttachment calls GetSecretValue on every secret, with
  * the caller's credentials. (Its rows also shared their key with the secrets.)
  */
 const READS_SECRETS_TYPES = new Set([
-  "AWS::SecretsManager::SecretTargetAttachment",
+  "AWS::MSK::BatchScramSecret",
+  SECRET_ATTACHMENT,
 ]);
 
 /**
@@ -482,6 +486,9 @@ export const PARENT_TYPES: ReadonlyMap<
     property: "LoadBalancerArn",
   }],
 ]);
+
+/** An EKS cluster that has no access entries, only the aws-auth ConfigMap. */
+export const NO_ACCESS_ENTRIES = /authentication mode must be set to/i;
 
 /** Classify a failed list call; null means a genuine error. */
 export function classifyListError(
