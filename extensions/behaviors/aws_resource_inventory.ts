@@ -119,7 +119,7 @@ const ScanArgsSchema = z.object({
     "Read only these regions (for testing or a quick look). Global types are still read unless includeGlobal is false.",
   ),
   onlyTypes: z.array(z.string()).optional().describe(
-    "Read only these CloudFormation types: a full name such as AWS::EC2::Instance, or a prefix ending in :: or *, such as AWS::EC2::. Every region is then swept with Cloud Control, since Resource Explorer can't be narrowed to the same types.",
+    "Read only these CloudFormation types: a full name such as AWS::EC2::Instance, or a prefix ending in :: or *, such as AWS::EC2::. Every region is then swept with Cloud Control, since Resource Explorer can't be narrowed to the same types. AWS::RedshiftServerless:: types are read only when named here, because listing them can create a service role.",
   ),
   includeAwsManaged: z.boolean().default(false).describe(
     "Keep resources AWS owns or provides in every account (managed IAM policies, AWS-managed prefix lists, default parameter groups, public CloudFormation types, ...). Resource Explorer never returns them.",
@@ -267,6 +267,23 @@ export function selectsType(entry: string, type: string): boolean {
   const e = entry.trim();
   if (e.endsWith("*")) return type.startsWith(e.slice(0, -1));
   return e.endsWith("::") ? type.startsWith(e) : type === e;
+}
+
+/**
+ * Services where even listing changes the account: the first Redshift
+ * Serverless request creates the role AWSServiceRoleForRedshift. They are read
+ * only when an onlyTypes entry names the service.
+ */
+const CREATES_ROLE_SERVICES = ["AWS::RedshiftServerless::"];
+
+/** Whether a run with these onlyTypes entries reads a type. */
+export function readsType(only: string[] | null, type: string): boolean {
+  const service = CREATES_ROLE_SERVICES.find((s) => type.startsWith(s));
+  if (!only) return !service;
+  return only.some((entry) =>
+    selectsType(entry, type) &&
+    (!service || entry.trim().startsWith(service))
+  );
 }
 
 /** The region serving an account-wide type, or null for a regional one. */
@@ -606,7 +623,7 @@ const MAX_ERRORS = 20;
 /** Behavior type that inventories every AWS resource into Postgres or files. */
 export const behavior = {
   type: "@dodgy-cloud/aws-resource-inventory",
-  version: "2026.12.26.1",
+  version: "2026.12.26.2",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
@@ -619,6 +636,12 @@ export const behavior = {
       toVersion: "2026.12.26.1",
       description:
         "No argument changes. onlyTypes now matches full type names; end an entry with :: or * for a prefix.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.26.2",
+      description:
+        "No argument changes. Redshift Serverless is read only when onlyTypes names it, because listing it can create a service role.",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -699,8 +722,7 @@ export const behavior = {
         const store = args._store ?? makeStore();
         const includeGlobal = args.includeGlobal ?? true;
         const typeFilter = args.onlyTypes?.length ? args.onlyTypes : null;
-        const filtered = (t: string) =>
-          !typeFilter || typeFilter.some((p) => selectsType(p, t));
+        const filtered = (t: string) => readsType(typeFilter, t);
 
         const bounded = () => {
           const timeout = AbortSignal.timeout(timeoutSeconds * 1000);

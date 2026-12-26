@@ -2184,3 +2184,35 @@ Deno.test("harmless properties and pointers to secrets are kept", () => {
     assertEquals(redactProperties(type, properties), properties);
   }
 });
+
+Deno.test("a service that creates a role when listed is read only when named", async () => {
+  const workgroup = "AWS::RedshiftServerless::Workgroup";
+  const cluster = "AWS::Redshift::Cluster";
+  const cases: [string[] | undefined, boolean][] = [
+    [undefined, false],
+    [["AWS::*"], false],
+    [["AWS::Redshift*"], false],
+    [["AWS::Redshift*", workgroup], true],
+    [["AWS::RedshiftServerless::"], true],
+    [[workgroup], true],
+  ];
+  for (const [onlyTypes, read] of cases) {
+    const fake = accountWith(
+      [cluster, workgroup],
+      () => ({ ResourceDescriptions: [described("a")] }),
+    );
+    const t = setup(fake, {
+      args: {
+        mode: "cloud-control",
+        onlyRegions: ["us-east-2"],
+        ...(onlyTypes ? { onlyTypes } : {}),
+      },
+    });
+    await t.run();
+    const name = JSON.stringify(onlyTypes);
+    assertEquals(fake.ccCallsFor(workgroup).length > 0, read, name);
+    // Unread, so its stored rows must not be marked removed.
+    const covered = t.scan().covered.flatMap((c) => c.types ?? []);
+    assertEquals(covered.includes(workgroup), read, name);
+  }
+});

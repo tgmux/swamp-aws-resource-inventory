@@ -221,6 +221,13 @@ the list permissions, and AWS charges for the metrics read (about $0.01 per
   secret with your credentials. Versions before 2026.12.26.1 listed it, so those
   scans show up as `GetSecretValue` calls in CloudTrail. The values were not
   returned or stored.
+- **Redshift Serverless is read only when you ask for it.** The first request to
+  that service, even a list, makes AWS create the role
+  `AWSServiceRoleForRedshift` in your account. To include it, name it in
+  `onlyTypes`, for example `AWS::RedshiftServerless::`. Versions before
+  2026.12.26.2 listed it in every Cloud Control sweep. Its stored rows stay as
+  they are until you scan it again. It is the only service known to do this;
+  others may.
 - **AWS-owned resources are left out.** Cloud Control lists, in every region,
   things AWS provides to every account: managed IAM policies, AWS-managed prefix
   lists, public CloudFormation types, default patch baselines and parameter
