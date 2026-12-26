@@ -74,18 +74,18 @@ globalArguments:
 
 ### `scan` arguments
 
-| Argument             | Default | Description                                                                                                       |
-| -------------------- | ------- | ----------------------------------------------------------------------------------------------------------------- |
-| `mode`               | `auto`  | `auto`: Resource Explorer where it covers a region, Cloud Control elsewhere. `cloud-control`: sweep every region. |
-| `concurrency`        | 4       | Regions read at once.                                                                                             |
-| `typeConcurrency`    | 8       | Cloud Control listings in flight per region.                                                                      |
-| `callTimeoutSeconds` | 120     | Limit for one listing (one type in one region, or one view, all pages) and each account-level call.               |
-| `onlyRegions`        | all     | Read only these regions (testing, a quick look). The scan is then never marked complete.                          |
-| `onlyTypes`          | all     | Read only types starting with these prefixes, e.g. `AWS::EC2::`. Every region is then swept with Cloud Control.   |
-| `includeGlobal`      | `true`  | Read account-wide types into region `global`.                                                                     |
-| `includeAwsManaged`  | `false` | Keep resources AWS owns or provides in every account (see below).                                                 |
-| `refreshCatalog`     | `false` | Rebuild the cached type catalog now.                                                                              |
-| `catalogMaxAgeDays`  | 7       | Rebuild the catalog when it is older than this.                                                                   |
+| Argument             | Default | Description                                                                                                                                                 |
+| -------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`               | `auto`  | `auto`: Resource Explorer where it covers a region, Cloud Control elsewhere. `cloud-control`: sweep every region.                                           |
+| `concurrency`        | 4       | Regions read at once.                                                                                                                                       |
+| `typeConcurrency`    | 8       | Cloud Control listings in flight per region.                                                                                                                |
+| `callTimeoutSeconds` | 120     | Limit for one listing (one type in one region, or one view, all pages) and each account-level call.                                                         |
+| `onlyRegions`        | all     | Read only these regions (testing, a quick look). The scan is then never marked complete.                                                                    |
+| `onlyTypes`          | all     | Read only these types: a full name (`AWS::EC2::Instance`), or a prefix ending in `::` or `*` (`AWS::EC2::`). Every region is then swept with Cloud Control. |
+| `includeGlobal`      | `true`  | Read account-wide types into region `global`.                                                                                                               |
+| `includeAwsManaged`  | `false` | Keep resources AWS owns or provides in every account (see below).                                                                                           |
+| `refreshCatalog`     | `false` | Rebuild the cached type catalog now.                                                                                                                        |
+| `catalogMaxAgeDays`  | 7       | Rebuild the catalog when it is older than this.                                                                                                             |
 
 ## Postgres
 
@@ -172,6 +172,26 @@ WHERE region = 'us-east-1' AND source = 'cloud-control' AND removed_at IS NULL;
 - `catalog` (`type-catalog`): the cached type list, the types learned to be
   unlistable, and the types the credentials' own policies deny.
 
+- `usage` (`usage`): from the `usage` method, see below.
+
+## Finding idle resources
+
+`usage` reads one CloudWatch metric per resource over the last `days` (14 by
+default) in every enabled region. It doesn't touch the inventory.
+
+| Resource         | Metric                                             |
+| ---------------- | -------------------------------------------------- |
+| EC2 instances    | CPU, average and peak                              |
+| RDS instances    | Connections, average and peak                      |
+| NAT gateways     | Bytes sent out, total                              |
+| Load balancers   | Requests (application) or bytes (network, gateway) |
+| EFS file systems | Client connections, total                          |
+
+`daysWithData: 0` means CloudWatch recorded nothing, as for a stopped server or
+a file system nobody mounted. Low usage doesn't prove nobody needs a resource.
+It needs `cloudwatch:GetMetricData` as well as the list permissions, and AWS
+charges for the metrics read (about $0.01 per 1,000).
+
 ## Things to know
 
 - **Speed.** Resource Explorer reads a region in about a second. The sweep takes
@@ -179,8 +199,21 @@ WHERE region = 'us-east-1' AND source = 'cloud-control' AND removed_at IS NULL;
   part of an hour. Turning on Resource Explorer (an aggregator index plus a
   default view) in an account makes it much faster.
 - **Coverage.** Resource Explorer and Cloud Control each support types the other
-  doesn't. Types that need a parent are not swept, so some child resources
-  (routes, for example) appear only through Resource Explorer.
+  doesn't. EKS node groups, add-ons, access entries, Fargate profiles and pod
+  identities, and load balancer listeners are listed for each parent. Other
+  types that need a parent are not swept, so some child resources (routes, for
+  example) appear only through Resource Explorer.
+- **Secrets are kept out.** Values of environment variables, user data and
+  properties named like passwords or keys are replaced with `[redacted]` before
+  anything is stored; names and references to secrets stay. This covers the
+  usual places, not every free-text field. It applies to new scans: rows and
+  file versions stored by versions before 2026.12.26.1 keep what they hold until
+  the type is scanned again, and older file versions until they are deleted.
+- **One type is never listed.** To list
+  `AWS::SecretsManager::SecretTargetAttachment`, AWS reads the value of every
+  secret with your credentials. Versions before 2026.12.26.1 listed it, so those
+  scans show up as `GetSecretValue` calls in CloudTrail. The values were not
+  returned or stored.
 - **AWS-owned resources are left out.** Cloud Control lists, in every region,
   things AWS provides to every account: managed IAM policies, AWS-managed prefix
   lists, public CloudFormation types, default patch baselines and parameter

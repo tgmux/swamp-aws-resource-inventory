@@ -40,6 +40,8 @@ import {
   type ListTypesCommandOutput,
 } from "npm:@aws-sdk/client-cloudformation@3.1177.0";
 
+import { CloudWatchClient } from "npm:@aws-sdk/client-cloudwatch@3.1177.0";
+
 export type { Index, Resource };
 
 /** The slice of an AWS SDK client the scan uses. */
@@ -60,6 +62,7 @@ export interface ClientFactory {
   resourceExplorer(region: string): ScanClient;
   cloudControl(region: string): ScanClient;
   cloudFormation(region: string): ScanClient;
+  cloudWatch(region: string): ScanClient;
 }
 
 /** Static credentials; absent means the default credential chain. */
@@ -110,6 +113,8 @@ export function sdkClients(credentials?: Credentials): ClientFactory {
       wrap(
         new CloudFormationClient({ region, credentials, maxAttempts: 5 }),
       ),
+    cloudWatch: (region) =>
+      wrap(new CloudWatchClient({ region, credentials, maxAttempts: 5 })),
   };
 }
 
@@ -443,6 +448,41 @@ const NEEDS_PARENT_TYPES = new Set([
   "AWS::DataZone::ProjectProfile",
 ]);
 
+/**
+ * Types never to list, because AWS's list handler opens the resources to
+ * answer: SecretTargetAttachment calls GetSecretValue on every secret, with
+ * the caller's credentials. (Its rows also shared their key with the secrets.)
+ */
+const READS_SECRETS_TYPES = new Set([
+  "AWS::SecretsManager::SecretTargetAttachment",
+]);
+
+/**
+ * Types listed one parent at a time: the parent type, and the property that
+ * takes the parent's identifier.
+ */
+export const PARENT_TYPES: ReadonlyMap<
+  string,
+  { type: string; property: string }
+> = new Map([
+  ...[
+    "AccessEntry",
+    "Addon",
+    "FargateProfile",
+    "Nodegroup",
+    "PodIdentityAssociation",
+  ].map((t) =>
+    [`AWS::EKS::${t}`, {
+      type: "AWS::EKS::Cluster",
+      property: "ClusterName",
+    }] as const
+  ),
+  ["AWS::ElasticLoadBalancingV2::Listener", {
+    type: "AWS::ElasticLoadBalancingV2::LoadBalancer",
+    property: "LoadBalancerArn",
+  }],
+]);
+
 /** Classify a failed list call; null means a genuine error. */
 export function classifyListError(
   e: unknown,
@@ -473,12 +513,19 @@ export function classifyListError(
   return null;
 }
 
-/** List one type in one region, every page. */
+/**
+ * List one type in one region, every page. `model` narrows it to a parent,
+ * for the types in PARENT_TYPES; its properties are added to each resource.
+ */
 export async function listType(
   cc: ScanClient,
   typeName: string,
   signal?: AbortSignal,
+  model?: Record<string, string>,
 ): Promise<TypeListing> {
+  if (READS_SECRETS_TYPES.has(typeName)) {
+    return { kind: "unlistable", reason: "listing it reads secret values" };
+  }
   const resources: {
     identifier: string;
     properties: Record<string, unknown>;
@@ -498,6 +545,7 @@ export async function listType(
             TypeName: typeName,
             MaxResults,
             NextToken,
+            ...(model ? { ResourceModel: JSON.stringify(model) } : {}),
           }),
           { abortSignal: signal },
         );
@@ -514,7 +562,10 @@ export async function listType(
         } catch {
           // Keep the identifier even if the properties don't parse.
         }
-        resources.push({ identifier: d.Identifier, properties });
+        resources.push({
+          identifier: d.Identifier,
+          properties: { ...model, ...properties },
+        });
       }
       NextToken = page.NextToken;
       if (!NextToken) break;

@@ -7,7 +7,10 @@
  * one fast, paginated listing. Every other region gets the slow sweep: Cloud
  * Control `ListResources` for every resource type CloudFormation knows. Types
  * that can't be listed on their own (they need a parent) are learned and
- * skipped on later runs. Account-wide types (IAM, CloudFront, Route 53, S3
+ * skipped on later runs, except the few in PARENT_TYPES, which are listed for
+ * each parent. Values of environment variables, user data and passwords are
+ * replaced before anything is stored, and a type whose listing makes AWS read
+ * secret values is never listed. Account-wide types (IAM, CloudFront, Route 53, S3
  * buckets, ...) are swept once and stored with region `global`.
  *
  * Rows are upserted into `<schema>.resources`; resources no longer seen, of a
@@ -37,10 +40,12 @@ import {
   listType,
   listViewResources,
   mapPool,
+  PARENT_TYPES,
   type Resource,
   type ScanClient,
   sdkClients,
   THROTTLED,
+  type TypeListing,
 } from "./_lib/aws.ts";
 import {
   checkSchemaName,
@@ -51,6 +56,8 @@ import {
   type ResourceRow,
 } from "./_lib/store.ts";
 import { FileStore } from "./_lib/file_store.ts";
+import { redactProperties } from "./_lib/sensitive.ts";
+import { measure, METRICS, UsageRowSchema } from "./_lib/usage.ts";
 
 export type { ClientFactory, ScanClient } from "./_lib/aws.ts";
 export type {
@@ -109,7 +116,7 @@ const ScanArgsSchema = z.object({
     "Read only these regions (for testing or a quick look). Global types are still read unless includeGlobal is false.",
   ),
   onlyTypes: z.array(z.string()).optional().describe(
-    "Read only CloudFormation types starting with one of these prefixes, e.g. AWS::EC2::. Every region is then swept with Cloud Control, since Resource Explorer can't be narrowed to the same types.",
+    "Read only these CloudFormation types: a full name such as AWS::EC2::Instance, or a prefix ending in :: or *, such as AWS::EC2::. Every region is then swept with Cloud Control, since Resource Explorer can't be narrowed to the same types.",
   ),
   includeAwsManaged: z.boolean().default(false).describe(
     "Keep resources AWS owns or provides in every account (managed IAM policies, AWS-managed prefix lists, default parameter groups, public CloudFormation types, ...). Resource Explorer never returns them.",
@@ -126,6 +133,36 @@ const ScanArgsSchema = z.object({
 });
 
 type ScanArgs = z.infer<typeof ScanArgsSchema>;
+
+const UsageArgsSchema = z.object({
+  days: z.number().int().min(1).max(90).default(14).describe(
+    "How many whole days to look back, up to today at 00:00 UTC.",
+  ),
+  onlyRegions: z.array(z.string()).optional().describe(
+    "Read only these regions; otherwise every enabled region except skipRegions.",
+  ),
+  concurrency: z.number().int().min(1).max(20).default(4).describe(
+    "How many regions to read at once.",
+  ),
+  callTimeoutSeconds: z.number().int().min(5).max(900).default(120).describe(
+    "Time limit for one listing or one batch of metrics.",
+  ),
+});
+
+type UsageArgs = z.infer<typeof UsageArgsSchema>;
+
+const UsageSchema = z.object({
+  accountId: z.string(),
+  label: z.string().nullable(),
+  from: z.string(),
+  to: z.string(),
+  days: z.number(),
+  skippedRegions: z.array(z.string()),
+  resources: z.array(UsageRowSchema),
+  errors: z.array(
+    z.object({ region: z.string(), type: z.string(), error: z.string() }),
+  ).describe("What could not be read; those resources are missing above."),
+});
 
 const RegionResultSchema = z.object({
   region: z.string().describe(
@@ -221,6 +258,13 @@ const GLOBAL_TYPES: { match: string; region: string }[] = [
   { match: "AWS::Route53RecoveryControl::", region: "us-west-2" },
   { match: "AWS::Route53RecoveryReadiness::", region: "us-west-2" },
 ];
+
+/** Whether an onlyTypes entry (a full name, or a prefix) selects a type. */
+export function selectsType(entry: string, type: string): boolean {
+  const e = entry.trim();
+  if (e.endsWith("*")) return type.startsWith(e.slice(0, -1));
+  return e.endsWith("::") ? type.startsWith(e) : type === e;
+}
 
 /** The region serving an account-wide type, or null for a regional one. */
 export function globalRegionOf(type: string): string | null {
@@ -434,6 +478,13 @@ export function awsProvided(
   return null;
 }
 
+/** Types identified by the ARN of the resource they belong to, not their own. */
+const BORROWED_ARN_TYPES = new Set([
+  "AWS::EKS::AccessEntry",
+  "AWS::SecretsManager::ResourcePolicy",
+  "AWS::SecretsManager::RotationSchedule",
+]);
+
 /** A row from a Cloud Control resource description. */
 export function rowFromCloudControl(
   type: string,
@@ -443,7 +494,9 @@ export function rowFromCloudControl(
   accountId: string,
   label: string | null,
 ): ResourceRow {
-  const arn = ownArn(type, identifier, properties);
+  const arn = BORROWED_ARN_TYPES.has(type)
+    ? null
+    : ownArn(type, identifier, properties);
   const tags = tagsFrom(properties.Tags);
   return {
     resourceKey: arn
@@ -460,7 +513,7 @@ export function rowFromCloudControl(
     identifier,
     name: tags?.Name ?? null,
     tags,
-    properties,
+    properties: redactProperties(type, properties),
   };
 }
 
@@ -539,13 +592,19 @@ const MAX_ERRORS = 20;
 /** Behavior type that inventories every AWS resource into Postgres or files. */
 export const behavior = {
   type: "@dodgy-cloud/aws-resource-inventory",
-  version: "2026.12.25.1",
+  version: "2026.12.26.1",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
       toVersion: "2026.12.25.1",
       description:
         "Add output (default postgres); databaseUrl is only required for postgres. Existing arguments stay as they are.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.26.1",
+      description:
+        "No argument changes. onlyTypes now matches full type names; end an entry with :: or * for a prefix.",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -563,6 +622,13 @@ export const behavior = {
       schema: CatalogSchema,
       lifetime: "infinite",
       garbageCollection: 5,
+    },
+    usage: {
+      description:
+        "How much servers, databases, NAT gateways, load balancers and file systems were used, from CloudWatch",
+      schema: UsageSchema,
+      lifetime: "infinite",
+      garbageCollection: 20,
     },
   },
   files: {
@@ -620,7 +686,7 @@ export const behavior = {
         const includeGlobal = args.includeGlobal ?? true;
         const typeFilter = args.onlyTypes?.length ? args.onlyTypes : null;
         const filtered = (t: string) =>
-          !typeFilter || typeFilter.some((p) => t.startsWith(p));
+          !typeFilter || typeFilter.some((p) => selectsType(p, t));
 
         const bounded = () => {
           const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
@@ -939,7 +1005,32 @@ export const behavior = {
             );
           }
         }
+        for (const entry of catalog && typeFilter ? typeFilter : []) {
+          const matches = catalog!.types.filter((t) => selectsType(entry, t));
+          if (matches.length === 0) {
+            log?.warning(
+              "onlyTypes entry {entry} matches no resource type; end it with :: or * to match a prefix",
+              { entry },
+            );
+          } else if (
+            !includeGlobal && matches.every((t) => globalRegionOf(t))
+          ) {
+            log?.warning(
+              "onlyTypes entry {entry} is account-wide, so it is not read: includeGlobal is false",
+              { entry },
+            );
+          }
+        }
+        if (catalog && typeFilter && !catalog.types.some(filtered)) {
+          throw new Error(
+            `onlyTypes matches no resource type: ${
+              typeFilter.join(", ")
+            }. Use full names, or prefixes ending in :: or *`,
+          );
+        }
         const unlistable = new Map(Object.entries(catalog?.unlistable ?? {}));
+        // Learned by versions that could not list them by parent.
+        for (const t of PARENT_TYPES.keys()) unlistable.delete(t);
         /** Learned identity-policy denials, skipped on later runs. */
         const denied = new Map(Object.entries(catalog?.denied ?? {}));
         for (const [t, r] of denied) deniedTypes.set(t, r);
@@ -968,6 +1059,34 @@ export const behavior = {
           try {
             /** Types throttled past the SDK's retries, tried again at the end. */
             const throttled: string[] = [];
+            const parents = new Map<string, TypeListing>();
+            /** List a type; one that needs a parent, for every parent. */
+            const fetchType = async (type: string): Promise<TypeListing> => {
+              const parent = PARENT_TYPES.get(type);
+              if (!parent) return await call((s) => listType(cc, type, s));
+              const found = parents.get(parent.type) ??
+                await call((s) => listType(cc, parent.type, s));
+              // Without the parents there is nothing to say about the children.
+              if (found.kind !== "listed") return found;
+              parents.set(parent.type, found);
+              const resources = [];
+              for (const p of found.resources) {
+                const part = await call((s) =>
+                  listType(cc, type, s, { [parent.property]: p.identifier })
+                );
+                if (part.kind === "absent") {
+                  // The parent went away, or its service did: not proof that
+                  // the other parents' children are gone.
+                  return {
+                    kind: "error",
+                    error: `could not be listed for ${p.identifier}`,
+                  };
+                }
+                if (part.kind !== "listed") return part;
+                resources.push(...part.resources);
+              }
+              return { kind: "listed", resources };
+            };
             const listOne = async (type: string, retry: boolean) => {
               if (unlistable.has(type) || denied.has(type)) {
                 if (denied.has(type)) typesDenied++;
@@ -975,7 +1094,7 @@ export const behavior = {
               }
               let outcome;
               try {
-                outcome = await call((s) => listType(cc, type, s));
+                outcome = await fetchType(type);
               } catch (e) {
                 if (signal?.aborted) throw e;
                 outcome = { kind: "error" as const, error: errorText(e) };
@@ -1252,6 +1371,125 @@ export const behavior = {
           },
         );
         return { dataHandles: handles };
+      },
+    },
+    usage: {
+      description:
+        "Read how much servers, databases, NAT gateways, load balancers and file systems were used over the last days, from CloudWatch, to find idle ones. Doesn't change the inventory",
+      arguments: UsageArgsSchema,
+      execute: async (
+        // `_clients` is for tests only; not in the schema.
+        args: UsageArgs & { _clients?: ClientFactory },
+        context: Context,
+      ) => {
+        const g = context.globalArgs;
+        const clients = args._clients ?? sdkClients(credentialsFrom(g));
+        const homeRegion = (g.homeRegion ?? "us-east-2").trim().toLowerCase();
+        const days = args.days ?? 14;
+        const to = new Date();
+        to.setUTCHours(0, 0, 0, 0);
+        const from = new Date(to.getTime() - days * 86_400_000);
+        const call = <T>(fn: (s: AbortSignal) => Promise<T>): Promise<T> => {
+          const timeout = AbortSignal.timeout(
+            (args.callTimeoutSeconds ?? 120) * 1000,
+          );
+          return fn(
+            context.signal
+              ? AbortSignal.any([context.signal, timeout])
+              : timeout,
+          );
+        };
+        const sts = clients.sts(homeRegion);
+        const ec2 = clients.ec2(homeRegion);
+        let accountId: string;
+        let enabled: string[];
+        try {
+          accountId = await call((s) => getAccountId(sts, s));
+          enabled = (await call((s) => describeRegions(ec2, s)))
+            .filter((r) => r.enabled).map((r) => r.name);
+        } finally {
+          sts.destroy();
+          ec2.destroy();
+        }
+        const norm = (list?: string[]) =>
+          new Set((list ?? []).map((r) => r.trim().toLowerCase()));
+        const skip = norm(g.skipRegions);
+        const only = args.onlyRegions ? norm(args.onlyRegions) : null;
+        const regions = enabled.filter((r) =>
+          !skip.has(r) && (!only || only.has(r))
+        );
+        if (regions.length === 0) {
+          throw new Error("No enabled region is left to read");
+        }
+
+        const resources: z.infer<typeof UsageRowSchema>[] = [];
+        const errors: { region: string; type: string; error: string }[] = [];
+        await mapPool(regions, args.concurrency ?? 4, async (region) => {
+          const cc = clients.cloudControl(region);
+          const cw = clients.cloudWatch(region);
+          try {
+            for (const [type, metric] of METRICS) {
+              try {
+                const found = await call((s) => listType(cc, type, s));
+                if (found.kind === "absent") continue;
+                if (found.kind !== "listed") {
+                  const error = found.kind === "error"
+                    ? found.error
+                    : found.reason;
+                  errors.push({ region, type, error });
+                  continue;
+                }
+                const rows = found.resources
+                  .map((r) =>
+                    rowFromCloudControl(
+                      type,
+                      region,
+                      r.identifier,
+                      r.properties,
+                      accountId,
+                      null,
+                    )
+                  )
+                  .filter((r) => !awsProvided(r, accountId));
+                resources.push(
+                  ...await call((s) => measure(cw, metric, rows, from, to, s)),
+                );
+              } catch (e) {
+                if (context.signal?.aborted) throw e;
+                errors.push({ region, type, error: errorText(e) });
+              }
+            }
+          } finally {
+            cc.destroy();
+            cw.destroy();
+          }
+        });
+        if (errors.length === regions.length * METRICS.size) {
+          throw new Error(
+            `Nothing could be read. First problem: ${errors[0].error}`,
+          );
+        }
+        for (const e of errors) {
+          context.logger?.warning("{region} {type} not read: {error}", e);
+        }
+        const order = (
+          r: { region: string; type: string; identifier: string },
+        ) => `${r.region} ${r.type} ${r.identifier}`;
+        resources.sort((a, b) => order(a).localeCompare(order(b)));
+        return {
+          dataHandles: [
+            await context.writeResource("usage", "usage", {
+              accountId,
+              label: g.label ?? null,
+              from: from.toISOString(),
+              to: to.toISOString(),
+              days,
+              skippedRegions: enabled.filter((r) => skip.has(r)),
+              resources,
+              errors,
+            }),
+          ],
+        };
       },
     },
   },

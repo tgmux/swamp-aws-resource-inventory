@@ -24,8 +24,10 @@ import {
   rowFromExplorer,
   type ScanClient,
   type ScanWrite,
+  selectsType,
 } from "./aws_resource_inventory.ts";
 import { classifyListError } from "./_lib/aws.ts";
+import { REDACTED, redactProperties } from "./_lib/sensitive.ts";
 
 const ACCOUNT = "111122223333";
 const VIEW_E2 =
@@ -45,7 +47,7 @@ interface Call {
 
 /**
  * Fake AWS. Handlers are keyed `<service>:<region>:<Command>` (services: ec2,
- * sts, re, cc, cfn), with `*` as a region wildcard; a call with no handler
+ * sts, re, cc, cfn, cw), with `*` as a region wildcard; a call with no handler
  * fails the test.
  */
 class FakeAws implements ClientFactory {
@@ -60,6 +62,7 @@ class FakeAws implements ClientFactory {
   resourceExplorer = (region: string) => this.client("re", region);
   cloudControl = (region: string) => this.client("cc", region);
   cloudFormation = (region: string) => this.client("cfn", region);
+  cloudWatch = (region: string) => this.client("cw", region);
 
   callsTo(service: string, command: string, region?: string): Call[] {
     return this.calls.filter((c) =>
@@ -1601,4 +1604,360 @@ Deno.test("upgrading keeps an existing definition as it is, on Postgres", () => 
   assertEquals(upgraded, old);
   assertEquals(behavior.globalArguments.parse(upgraded).output, "postgres");
   assertEquals(behavior.upgrades.at(-1)!.toVersion, behavior.version);
+});
+
+/** An account whose catalog is `types`, with Cloud Control answered by `cc`. */
+function accountWith(types: string[], cc: Handler): FakeAws {
+  return account({
+    "cfn:us-east-2:ListTypes": (i) => ({
+      TypeSummaries: (i.ProvisioningType === "FULLY_MUTABLE" ? types : [])
+        .map((TypeName) => ({ TypeName })),
+    }),
+    "cc:*:ListResources": cc,
+  });
+}
+
+const described = (Identifier: string, properties: Input = {}) => ({
+  Identifier,
+  Properties: JSON.stringify(properties),
+});
+
+Deno.test("the type whose listing reads secret values is never listed", async () => {
+  const attachment = "AWS::SecretsManager::SecretTargetAttachment";
+  const secret = "AWS::SecretsManager::Secret";
+  const arn = `arn:aws:secretsmanager:us-east-2:${ACCOUNT}:secret:db-AbCdEf`;
+  for (
+    const onlyTypes of [undefined, ["AWS::SecretsManager::"], [attachment]]
+  ) {
+    const fake = accountWith(
+      [secret, attachment, "AWS::EC2::VPC"],
+      (i) => ({
+        ResourceDescriptions: i.TypeName === secret
+          ? [described(arn, { Id: arn })]
+          : [described("x")],
+      }),
+    );
+    const t = setup(fake, { args: { mode: "cloud-control", onlyTypes } });
+    // Asking for nothing else leaves nothing read, which is an error.
+    if (onlyTypes?.[0] === attachment) await assertRejects(() => t.run());
+    else {
+      await t.run();
+      assertEquals(t.row(arn)?.resourceType, secret);
+    }
+    assertEquals(fake.ccCallsFor(attachment), []);
+  }
+});
+
+Deno.test("onlyTypes entries are full names, or prefixes ending in :: or *", () => {
+  assert(selectsType("AWS::EC2::VPC", "AWS::EC2::VPC"));
+  assert(!selectsType("AWS::EC2::VPC", "AWS::EC2::VPCEndpoint"));
+  assert(!selectsType("AWS::EC2", "AWS::EC2::VPC"));
+  assert(selectsType("AWS::EC2::", "AWS::EC2::VPC"));
+  assert(selectsType(" AWS::EC2::VPC* ", "AWS::EC2::VPCEndpoint"));
+});
+
+Deno.test("onlyTypes that match nothing fail clearly, before any listing", async () => {
+  const fake = account();
+  const t = setup(fake, { args: { onlyTypes: ["AWS::EC2"] } });
+  await assertRejects(
+    () => t.run(),
+    Error,
+    "onlyTypes matches no resource type",
+  );
+  assertEquals(fake.callsTo("cc", "ListResources"), []);
+  assertEquals(t.store.writes, []);
+});
+
+const CLUSTER = "AWS::EKS::Cluster";
+const NODEGROUP = "AWS::EKS::Nodegroup";
+
+Deno.test("child types are listed for every parent, even if learned as unlistable", async () => {
+  const fake = accountWith([CLUSTER, NODEGROUP], (i) => {
+    if (i.TypeName === CLUSTER) {
+      return { ResourceDescriptions: [described("a"), described("b")] };
+    }
+    const { ClusterName } = JSON.parse(i.ResourceModel as string);
+    return { ResourceDescriptions: [described(`${ClusterName}/workers`)] };
+  });
+  const t = setup(fake, {
+    args: { onlyTypes: [NODEGROUP], onlyRegions: ["us-east-2"] },
+    stored: {
+      "type-catalog": {
+        builtAt: new Date().toISOString(),
+        builtIn: "us-east-2",
+        types: [CLUSTER, NODEGROUP],
+        unlistable: { [NODEGROUP]: "list needs a parent resource" },
+        denied: {},
+      },
+    },
+  });
+  await t.run();
+  // The clusters were only read to find the node groups.
+  assertEquals(t.scan().rows.map((r) => r.identifier).sort(), [
+    "a/workers",
+    "b/workers",
+  ]);
+  assertEquals(t.scan().rows[0].properties?.ClusterName, "a");
+  assertEquals(t.scan().covered[0].types, [NODEGROUP]);
+});
+
+Deno.test("children are not covered unless every parent's were read", async () => {
+  for (
+    const [failing, error] of [
+      [CLUSTER, awsError("InternalFailure", "try later")],
+      [NODEGROUP, awsError("InternalFailure", "try later")],
+      [NODEGROUP, awsError("TypeNotFoundException", "gone")],
+    ] as const
+  ) {
+    const fake = accountWith([CLUSTER, NODEGROUP, "AWS::EC2::VPC"], (i) => {
+      if (i.TypeName === "AWS::EC2::VPC") {
+        return { ResourceDescriptions: [described("vpc-1")] };
+      }
+      const second = i.TypeName === CLUSTER ||
+        (i.ResourceModel as string).includes('"b"');
+      if (i.TypeName === failing && second) throw error;
+      return i.TypeName === CLUSTER
+        ? { ResourceDescriptions: [described("a"), described("b")] }
+        : { ResourceDescriptions: [described("a/workers")] };
+    });
+    const t = setup(fake, {
+      args: { onlyTypes: ["AWS::EC2::VPC", NODEGROUP], includeGlobal: false },
+    });
+    await t.run();
+    for (const c of t.scan().covered) assertEquals(c.types, ["AWS::EC2::VPC"]);
+    assertEquals(t.scan().complete, false);
+  }
+});
+
+Deno.test("types identified by another resource's ARN don't take its row", () => {
+  const role = `arn:aws:iam::${ACCOUNT}:role/admin|a`;
+  const secret = `arn:aws:secretsmanager:us-east-2:${ACCOUNT}:secret:db`;
+  for (
+    const [type, id] of [
+      ["AWS::EKS::AccessEntry", role],
+      ["AWS::SecretsManager::RotationSchedule", secret],
+      ["AWS::SecretsManager::ResourcePolicy", secret],
+    ]
+  ) {
+    const row = rowFromCloudControl(type, "us-east-2", id, {}, ACCOUNT, null);
+    assertEquals(row.arn, null);
+    assertStringIncludes(row.resourceKey, `${type}:${id}`);
+  }
+});
+
+Deno.test("secret values are redacted, names and references kept", () => {
+  const ref = `arn:aws:secretsmanager:us-east-2:${ACCOUNT}:secret:db`;
+  assertEquals(
+    redactProperties("AWS::ECS::TaskDefinition", {
+      Family: "app",
+      ContainerDefinitions: [{
+        Image: "app:1",
+        Environment: [
+          { Name: "SEED", Value: "hunter2" },
+          { Name: "TOPIC", Value: ref },
+        ],
+        Secrets: [{ Name: "DB", ValueFrom: ref }],
+      }],
+    }),
+    {
+      Family: "app",
+      ContainerDefinitions: [{
+        Image: "app:1",
+        Environment: [
+          { Name: "SEED", Value: REDACTED },
+          { Name: "TOPIC", Value: ref },
+        ],
+        Secrets: [{ Name: "DB", ValueFrom: ref }],
+      }],
+    },
+  );
+  assertEquals(
+    redactProperties("AWS::Lambda::Function", {
+      Environment: { Variables: { TOKEN: "hunter2", EMPTY: "" } },
+    }),
+    { Environment: { Variables: { TOKEN: REDACTED, EMPTY: "" } } },
+  );
+  // CodeBuild's Environment describes the build machine; only its variables
+  // hold values, and only PLAINTEXT ones the value itself.
+  assertEquals(
+    redactProperties("AWS::CodeBuild::Project", {
+      Environment: {
+        Image: "standard:7.0",
+        EnvironmentVariables: [
+          { Name: "A", Type: "PLAINTEXT", Value: "hunter2" },
+          { Name: "B", Type: "PARAMETER_STORE", Value: "/app/b" },
+        ],
+      },
+    }),
+    {
+      Environment: {
+        Image: "standard:7.0",
+        EnvironmentVariables: [
+          { Name: "A", Type: "PLAINTEXT", Value: REDACTED },
+          { Name: "B", Type: "PARAMETER_STORE", Value: "/app/b" },
+        ],
+      },
+    },
+  );
+  assertEquals(
+    redactProperties("AWS::SageMaker::Model", {
+      PrimaryContainer: { Environment: { KEY: "hunter2" } },
+    }),
+    { PrimaryContainer: { Environment: { KEY: REDACTED } } },
+  );
+  assertEquals(
+    redactProperties("AWS::EC2::LaunchTemplate", {
+      LaunchTemplateData: { UserData: "aHVudGVyMg==", KeyName: "ops" },
+    }),
+    { LaunchTemplateData: { UserData: REDACTED, KeyName: "ops" } },
+  );
+  assertEquals(
+    redactProperties("AWS::RDS::DBInstance", {
+      MasterUserPassword: "hunter2",
+      ManageMasterUserPassword: true,
+      MasterUserSecret: { SecretArn: ref },
+    }),
+    {
+      MasterUserPassword: REDACTED,
+      ManageMasterUserPassword: true,
+      MasterUserSecret: { SecretArn: ref },
+    },
+  );
+  assertEquals(
+    redactProperties("AWS::ElasticBeanstalk::Environment", {
+      OptionSettings: [{
+        Namespace: "aws:elasticbeanstalk:application:environment",
+        OptionName: "KEY",
+        Value: "hunter2",
+      }],
+    }),
+    {
+      OptionSettings: [{
+        Namespace: "aws:elasticbeanstalk:application:environment",
+        OptionName: "KEY",
+        Value: REDACTED,
+      }],
+    },
+  );
+  assertEquals(
+    redactProperties("AWS::SSM::Parameter", { Name: "/a", Value: "hunter2" }),
+    { Name: "/a", Value: REDACTED },
+  );
+});
+
+Deno.test("a scan stores redacted properties", async () => {
+  const fake = accountWith(["AWS::Lambda::Function"], () => ({
+    ResourceDescriptions: [
+      described("fn", { Environment: { Variables: { TOKEN: "hunter2" } } }),
+    ],
+  }));
+  const t = setup(fake, { args: { mode: "cloud-control" } });
+  await t.run();
+  assert(!JSON.stringify(t.scan()).includes("hunter2"));
+});
+
+/** Run `usage` in us-east-2 with these Cloud Control and CloudWatch answers. */
+async function runUsage(
+  cc: Record<string, unknown[]>,
+  cw: Handler,
+) {
+  const fake = account({
+    "cc:*:ListResources": (i) => ({
+      ResourceDescriptions: cc[i.TypeName as string] ?? [],
+    }),
+    "cw:*:GetMetricData": cw,
+  });
+  const test = createModelTestContext({
+    globalArgs: { homeRegion: "us-east-2", output: "files" },
+    methodName: "usage",
+  });
+  await behavior.methods.usage.execute(
+    { days: 3, onlyRegions: ["us-east-2"], _clients: fake } as never,
+    test.context as never,
+  );
+  const usage = test.getWrittenResources()[0].data as {
+    resources: Record<string, unknown>[];
+    errors: Record<string, unknown>[];
+  };
+  return { fake, usage };
+}
+
+type Query = {
+  Id: string;
+  MetricStat: { Metric: { Namespace: string; Dimensions: Input[] } };
+};
+
+Deno.test("usage: levels are averaged, totals summed, and no data is not zero", async () => {
+  const lb = (kind: string) =>
+    `arn:aws:elasticloadbalancing:us-east-2:${ACCOUNT}:loadbalancer/${kind}/x/1`;
+  const { fake, usage } = await runUsage({
+    "AWS::EC2::Instance": [described("i-busy"), described("i-stopped")],
+    "AWS::ElasticLoadBalancingV2::LoadBalancer": [
+      described(lb("app")),
+      described(lb("net")),
+    ],
+  }, (i) => ({
+    MetricDataResults: (i.MetricDataQueries as Query[]).map((q) => {
+      const id = q.MetricStat.Metric.Dimensions[0].Value;
+      const Values = id === "i-stopped"
+        ? []
+        : q.Id.startsWith("maximum")
+        ? [50, 90, 10]
+        : [1, 2, 3];
+      return { Id: q.Id, StatusCode: "Complete", Values };
+    }),
+  }));
+  const by = (id: string) => usage.resources.find((r) => r.identifier === id)!;
+  assertEquals(
+    [by("i-busy").average, by("i-busy").peak, by("i-busy").total],
+    [2, 90, null],
+  );
+  assertEquals(
+    [by("i-stopped").daysWithData, by("i-stopped").average],
+    [0, null],
+  );
+  assertEquals([by(lb("app")).total, by(lb("app")).unit], [6, "requests"]);
+  assertEquals(by(lb("net")).metric, "AWS/NetworkELB/ProcessedBytes");
+  const sent = fake.callsTo("cw", "GetMetricData").flatMap((c) =>
+    c.input.MetricDataQueries as Query[]
+  );
+  assert(
+    sent.some((q) => q.MetricStat.Metric.Dimensions[0].Value === "net/x/1"),
+  );
+  assertEquals(fake.created.length, fake.destroyed.length);
+});
+
+Deno.test("usage: pages are joined, and more than 500 queries are split", async () => {
+  const { fake, usage } = await runUsage({
+    "AWS::EC2::Instance": Array.from(
+      { length: 251 },
+      (_, n) => described(`i-${n}`),
+    ),
+  }, (i) => ({
+    MetricDataResults: (i.MetricDataQueries as Query[]).map((q) => ({
+      Id: q.Id,
+      Values: [i.NextToken ? 3 : 1],
+    })),
+    NextToken: i.NextToken ? undefined : "more",
+  }));
+  assertEquals(fake.callsTo("cw", "GetMetricData").length, 4);
+  assertEquals(usage.resources.length, 251);
+  assert(usage.resources.every((r) => r.daysWithData === 2 && r.average === 2));
+});
+
+Deno.test("usage: a failed metric read is an error, never an idle resource", async () => {
+  const { usage } = await runUsage({
+    "AWS::EC2::Instance": [described("i-1")],
+    "AWS::EFS::FileSystem": [described("fs-1")],
+  }, (i) => ({
+    MetricDataResults: (i.MetricDataQueries as Query[]).map((q) => ({
+      Id: q.Id,
+      StatusCode: q.MetricStat.Metric.Namespace === "AWS/EC2"
+        ? "InternalError"
+        : "Complete",
+      Values: [],
+    })),
+  }));
+  assertEquals(usage.resources.map((r) => r.identifier), ["fs-1"]);
+  assertEquals(usage.errors.map((e) => e.type), ["AWS::EC2::Instance"]);
 });
