@@ -59,6 +59,13 @@ import {
   type ResourceRow,
 } from "./_lib/store.ts";
 import { FileStore } from "./_lib/file_store.ts";
+import {
+  checkOutputDir,
+  exportFiles,
+  exportName,
+  type ExportTexts,
+  resolveOutputDir,
+} from "./_lib/export.ts";
 import { redactProperties } from "./_lib/sensitive.ts";
 import { isMeasured, measure, METRICS, UsageRowSchema } from "./_lib/usage.ts";
 
@@ -91,6 +98,9 @@ const GlobalArgsSchema = z.object({
   ),
   output: z.enum(["postgres", "files"]).default("postgres").describe(
     "Where the inventory goes. postgres: tables in databaseUrl. files: swamp files on this behavior, inventory (JSON, with history) and inventory-csv (current resources).",
+  ),
+  outputDir: z.string().min(1).optional().describe(
+    "With output files: a folder that also gets each scan's inventory as ordinary files, <behavior name>-aws.csv and <behavior name>-aws.json. Created if missing; ~ is the home directory and a relative path starts at the swamp repository. Swamp's own files are written either way.",
   ),
   databaseUrl: z.string().min(1).meta({ sensitive: true }).optional().describe(
     "Postgres connection URL, including credentials and sslmode. Required when output is postgres. Store it with swamp vault put and wire it with a vault.get(...) expression.",
@@ -207,6 +217,9 @@ const SummarySchema = z.object({
   output: z.enum(["postgres", "files"]).default("postgres"),
   databaseSchema: z.string().nullable().describe(
     "Postgres schema written to; null when output is files.",
+  ),
+  outputDir: z.string().nullable().default(null).describe(
+    "Folder the inventory is copied to after the scan; null when not set.",
   ),
   regions: z.array(RegionResultSchema),
   skippedRegions: z.array(z.string()),
@@ -567,6 +580,8 @@ interface Context {
     instanceName: string,
   ) => Promise<Record<string, unknown> | null>;
   // The rest is only used when output is files.
+  repoDir?: string;
+  definition?: { name: string };
   modelType?: unknown;
   modelId?: string;
   createFileWriter?: (
@@ -587,17 +602,29 @@ interface Context {
   };
 }
 
-/** A FileStore on this behavior's swamp files; handles go to `handles`. */
+/**
+ * A FileStore on this behavior's swamp files; handles go to `handles`, and what
+ * was written to `texts`.
+ */
 function fileStoreFor(
   context: Context,
   handles: { name: string }[],
+  texts: Partial<ExportTexts>,
 ): FileStore {
   const { createFileWriter, dataRepository, modelId, modelType } = context;
   if (!createFileWriter || !dataRepository || !modelId) {
     throw new Error("output files needs a swamp version with file outputs");
   }
   const write = async (name: string, text: string) => {
-    handles.push(await createFileWriter(name, name).writeText(text));
+    const handle = await createFileWriter(name, name).writeText(text);
+    // A workflow's `vary` stores under a suffixed name, which the next scan
+    // wouldn't read back: every scan would look like the first.
+    if (handle.name !== name) {
+      throw new Error(
+        `swamp stored ${name} as ${handle.name}, so the next scan would not find the history: don't use vary with output files, use one behavior per account`,
+      );
+    }
+    handles.push(handle);
   };
   return new FileStore({
     read: async () => {
@@ -616,8 +643,14 @@ function fileStoreFor(
       }
       return null;
     },
-    writeJson: (text) => write("inventory", text),
-    writeCsv: (text) => write("inventory-csv", text),
+    writeJson: async (text) => {
+      await write("inventory", text);
+      texts.json = text;
+    },
+    writeCsv: async (text) => {
+      await write("inventory-csv", text);
+      texts.csv = text;
+    },
   });
 }
 
@@ -626,7 +659,7 @@ const MAX_ERRORS = 20;
 /** Behavior type that inventories every AWS resource into Postgres or files. */
 export const behavior = {
   type: "@dodgy-cloud/aws-resource-inventory",
-  version: "2026.12.26.3",
+  version: "2026.12.30.1",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
@@ -651,6 +684,12 @@ export const behavior = {
       toVersion: "2026.12.26.3",
       description:
         "No argument changes. Types that can't be listed are remembered per region; the cached type catalog is rebuilt once.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.30.1",
+      description:
+        "Add outputDir (optional). Existing arguments stay as they are.",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -719,8 +758,9 @@ export const behavior = {
         const clients = args._clients ?? sdkClients(credentials);
         // Built now so a bad URL fails before the scan, not an hour into it.
         const handles: { name: string }[] = [];
+        const texts: Partial<ExportTexts> = {};
         const makeStore = (): InventoryStore => {
-          if (schema === null) return fileStoreFor(context, handles);
+          if (schema === null) return fileStoreFor(context, handles, texts);
           if (!g.databaseUrl) {
             throw new Error(
               "databaseUrl is required when output is postgres; set output to files to do without a database",
@@ -729,6 +769,21 @@ export const behavior = {
           return new PgStore(g.databaseUrl, schema);
         };
         const store = args._store ?? makeStore();
+        if (g.outputDir !== undefined && output !== "files") {
+          throw new Error(
+            "outputDir only applies when output is files; set output to files, or leave outputDir out",
+          );
+        }
+        const outputDir = g.outputDir === undefined
+          ? null
+          : resolveOutputDir(g.outputDir, context.repoDir);
+        const behaviorName = context.definition?.name;
+        if (outputDir !== null) {
+          if (!behaviorName) {
+            throw new Error("outputDir needs a behavior with a name");
+          }
+          await checkOutputDir(outputDir);
+        }
         const includeGlobal = args.includeGlobal ?? true;
         const typeFilter = args.onlyTypes?.length ? args.onlyTypes : null;
         const filtered = (t: string) => readsType(typeFilter, t);
@@ -1399,6 +1454,7 @@ export const behavior = {
           globalComplete && !only;
         const finishedAt = new Date().toISOString();
         results.sort((a, b) => a.region.localeCompare(b.region));
+        signal?.throwIfAborted();
         let written;
         try {
           written = await store.write({
@@ -1437,6 +1493,7 @@ export const behavior = {
             mode,
             output,
             databaseSchema: schema,
+            outputDir,
             regions: results,
             skippedRegions,
             disabledRegions,
@@ -1468,6 +1525,32 @@ export const behavior = {
             complete,
           },
         );
+
+        // Last, once the scan is stored and reported: a failed copy fails the
+        // run, but loses nothing.
+        if (outputDir !== null && behaviorName) {
+          const { csv, json } = texts;
+          if (csv === undefined || json === undefined) {
+            throw new Error("There is no inventory to copy to outputDir");
+          }
+          signal?.throwIfAborted();
+          try {
+            const paths = await exportFiles(
+              outputDir,
+              `${exportName(behaviorName)}-aws`,
+              { csv, json },
+            );
+            log?.info("Copied the inventory to {paths}", {
+              paths: paths.join(", "),
+            });
+          } catch (e) {
+            throw new Error(
+              `The scan is stored in swamp, but copying it to ${outputDir} failed: ${
+                errorText(e)
+              }`,
+            );
+          }
+        }
         return { dataHandles: handles };
       },
     },

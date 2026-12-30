@@ -2286,3 +2286,86 @@ Deno.test("a type one region can't list is still listed in the others, now and o
   assertEquals(third.callsTo("cfn", "ListTypes").length > 0, true);
   assertEquals(certCalls(third), regions);
 });
+
+Deno.test("outputDir: a scan also writes ordinary files, and a bad setting fails first", async () => {
+  const root = await Deno.makeTempDir();
+  const run = (
+    globalArgs: Record<string, unknown>,
+    onWrite = () => {},
+    suffix = "",
+  ) => {
+    const test = createModelTestContext({
+      globalArgs: { homeRegion: "us-east-2", ...globalArgs },
+      methodName: "scan",
+    });
+    const written: Record<string, string> = {};
+    Object.assign(test.context, {
+      modelId: "m1",
+      repoDir: root,
+      definition: { name: "inv-prod" },
+      createFileWriter: (_spec: string, name: string) => ({
+        writeText: (text: string) => {
+          written[name] = text;
+          onWrite();
+          return Promise.resolve({ name: name + suffix });
+        },
+      }),
+      dataRepository: {
+        getContent: () => Promise.resolve(null),
+        findByName: () => Promise.resolve(null),
+      },
+    });
+    const args = { mode: "auto", _clients: account() };
+    const result = behavior.methods.scan.execute(
+      args as never,
+      test.context as never,
+    );
+    const summary = () =>
+      test.getWrittenResources().find((r) => r.name === "summary")?.data as
+        | Record<string, unknown>
+        | undefined;
+    return { result, written, summary };
+  };
+  try {
+    const ok = run({ output: "files", outputDir: "out" });
+    await ok.result;
+    assertEquals(ok.summary()!.outputDir, `${root}/out`);
+    assertEquals(
+      Deno.readTextFileSync(`${root}/out/inv-prod-aws.csv`),
+      ok.written["inventory-csv"],
+    );
+    assertEquals(
+      Deno.readTextFileSync(`${root}/out/inv-prod-aws.json`),
+      ok.written["inventory"],
+    );
+
+    // The folder goes away during the scan: stored and reported, but failed.
+    const lost = run(
+      { output: "files", outputDir: "lost" },
+      () => {
+        try {
+          Deno.removeSync(`${root}/lost`);
+        } catch {
+          // Already removed.
+        }
+      },
+    );
+    await assertRejects(() => lost.result, Error, "stored in swamp, but");
+    assert(lost.summary());
+
+    // Stored under another name, the history would never be read back.
+    const varied = run({ output: "files" }, undefined, "-prod");
+    await assertRejects(() => varied.result, Error, "don't use vary");
+    assertEquals(Object.keys(varied.written), ["inventory-csv"]);
+
+    Deno.writeTextFileSync(`${root}/file`, "x");
+    const bad = run({ output: "files", outputDir: "file" });
+    await assertRejects(() => bad.result, Error, "can't be written to");
+    assertEquals(bad.written, {});
+
+    const pg = run({ databaseUrl: "postgres://h/db", outputDir: "out" });
+    await assertRejects(() => pg.result, Error, "only applies when output is");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});

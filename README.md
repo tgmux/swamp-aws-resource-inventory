@@ -69,6 +69,7 @@ globalArguments:
 | `label`                                          | Free-form label stored on every row, e.g. the profile name.                                                                         |
 | `skipRegions`                                    | Regions never to read, e.g. unreachable ones. Their rows are left as they are. Default `[]`.                                        |
 | `output`                                         | `postgres` (default) or `files`.                                                                                                    |
+| `outputDir`                                      | Optional, with `output: files`: a folder that also gets the inventory as ordinary files (see [Files](#files)).                      |
 | `databaseUrl`                                    | Postgres connection URL (sensitive), required for `output: postgres`: store it with `swamp vault put` and wire it with `vault.get`. |
 | `databaseSchema`                                 | Schema for the tables, created if missing. A lower-case identifier. Default `aws_inventory`.                                        |
 
@@ -131,9 +132,37 @@ database arguments are ignored:
 swamp data query 'behavior("resource-inventory-dev") && name == "inventory"' --select content
 ```
 
-Swamp keeps the last 20 versions of each. Properties are stored as AWS returns
-them, except for likely secrets (see [Things to know](#things-to-know)), and
-anyone who can read the behavior's data can read them. The whole file is
+To also get ordinary files, set `outputDir` to a folder:
+
+```yaml
+globalArguments:
+  output: files
+  outputDir: ~/inventory
+```
+
+Each successful scan then writes `<behavior name>-aws.csv` and
+`<behavior name>-aws.json` there, replacing the ones from the scan before. The
+folder is created if missing, and checked before the scan starts.
+
+- `~` is the home directory of the user swamp runs as, and a relative path
+  starts at the swamp repository. The files are written on the machine that runs
+  the scan; on a remote worker, use an absolute path.
+- They are copies: swamp's own files are still what the next scan builds on, so
+  editing or deleting the copies loses no history. If only the copy fails, the
+  run fails but the scan is stored, and one copy can be newer than the other
+  until the next successful scan.
+- Behaviors with different names can share a folder; two repositories with a
+  behavior of the same name should not.
+- Anyone who can read the folder can read the copies. New files get the default
+  permissions; if you change them, later scans keep your change.
+
+Use one behavior per account. A workflow step that sets `vary` on the data of
+one shared behavior fails with `output: files`, because each scan has to find
+the history of the one before.
+
+Swamp keeps the last 20 versions of its own files. Properties are stored as AWS
+returns them, except for likely secrets (see [Things to know](#things-to-know)),
+and anyone who can read the behavior's data can read them. The whole file is
 rewritten on every scan, and a scan fails once the JSON passes about 500 MB: for
 a full sweep of a large account, prefer Postgres.
 
@@ -281,7 +310,7 @@ permissions.
 Unit tests replace AWS and Postgres with fakes:
 
 ```sh
-deno test --allow-env --allow-read extensions/behaviors/
+deno test --allow-env --allow-read --allow-write extensions/behaviors/
 ```
 
 The Postgres store tests run when `TEST_DATABASE_URL` points at a database they
@@ -289,7 +318,7 @@ can create schemas in:
 
 ```sh
 TEST_DATABASE_URL=postgres://user@localhost:5432/scratch \
-  deno test --allow-env --allow-read --allow-net extensions/behaviors/
+  deno test --allow-env --allow-read --allow-write --allow-net extensions/behaviors/
 ```
 
 ## License
